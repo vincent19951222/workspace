@@ -1,0 +1,227 @@
+{
+  "generated_at": "2026-09-29T06:19:19.322Z",
+  "snapshot": "isg-pre-phase1-20260929-141919.db",
+  "per_week_user": [
+    {
+      "label": "8.25",
+      "date_anchor": "2026-08-25",
+      "name": "刘志鹏",
+      "total": 14,
+      "valid": 8,
+      "invalid": 6,
+      "progress_zero": 14
+    },
+    {
+      "label": "8.25",
+      "date_anchor": "2026-08-25",
+      "name": "文品",
+      "total": 0,
+      "valid": 0,
+      "invalid": 0,
+      "progress_zero": 0
+    },
+    {
+      "label": "8.25",
+      "date_anchor": "2026-08-25",
+      "name": "陈珈佑",
+      "total": 0,
+      "valid": 0,
+      "invalid": 0,
+      "progress_zero": 0
+    },
+    {
+      "label": "8.25",
+      "date_anchor": "2026-08-25",
+      "name": "李晓风",
+      "total": 0,
+      "valid": 0,
+      "invalid": 0,
+      "progress_zero": 0
+    },
+    {
+      "label": "9.28",
+      "date_anchor": "2026-09-28",
+      "name": "刘志鹏",
+      "total": 14,
+      "valid": 0,
+      "invalid": 14,
+      "progress_zero": 14
+    },
+    {
+      "label": "9.28",
+      "date_anchor": "2026-09-28",
+      "name": "文品",
+      "total": 0,
+      "valid": 0,
+      "invalid": 0,
+      "progress_zero": 0
+    },
+    {
+      "label": "9.28",
+      "date_anchor": "2026-09-28",
+      "name": "陈珈佑",
+      "total": 0,
+      "valid": 0,
+      "invalid": 0,
+      "progress_zero": 0
+    },
+    {
+      "label": "9.28",
+      "date_anchor": "2026-09-28",
+      "name": "李晓风",
+      "total": 2,
+      "valid": 1,
+      "invalid": 1,
+      "progress_zero": 2
+    }
+  ],
+  "invalid_items": [
+    {
+      "id": 3,
+      "week": 1,
+      "user": 1,
+      "title_first_line": "ER新产品服务体系搭建",
+      "has_done": false
+    },
+    {
+      "id": 4,
+      "week": 1,
+      "user": 1,
+      "title_first_line": "ECG新产品服务体系搭建",
+      "has_done": false
+    },
+    {
+      "id": 6,
+      "week": 1,
+      "user": 1,
+      "title_first_line": "新人技术支持+新人带教",
+      "has_done": false
+    },
+    {
+      "id": 7,
+      "week": 1,
+      "user": 1,
+      "title_first_line": "学科带教",
+      "has_done": false
+    },
+    {
+      "id": 13,
+      "week": 1,
+      "user": 1,
+      "title_first_line": "英语水平-自学（最迟年底考核）",
+      "has_done": false
+    },
+    {
+      "id": 14,
+      "week": 1,
+      "user": 1,
+      "title_first_line": "AI工具使用",
+      "has_done": false
+    },
+    {
+      "id": 15,
+      "week": 2,
+      "user": 1,
+      "title_first_line": "mi-ICU 禅道 BUG 定期评审与跟进，输出禅道 DFS 需求、后续扩充 ER",
+      "has_done": false
+    },
+    {
+      "id": 16,
+      "week": 2,
+      "user": 1,
+      "title_first_line": "质量管理智能体建设、质量QE单",
+      "has_done": false
+    },
+    {
+      "id": 17,
+      "week": 2,
+      "user": 1,
+      "title_first_line": "ER新产品服务体系搭建",
+      "has_done": false
+    },
+    {
+      "id": 18,
+      "week": 2,
+      "user": 1,
+      "title_first_line": "ECG新产品服务体系搭建",
+      "has_done": false
+    },
+    {
+      "id": 19,
+      "week": 2,
+      "user": 1,
+      "title_first_line": "重点项目技术支持",
+      "has_done": false
+    },
+    {
+      "id": 20,
+      "week": 2,
+      "user": 1,
+      "title_first_line": "新人技术支持+新人带教",
+      "has_done": false
+    },
+    {
+      "id": 21,
+      "week": 2,
+      "user": 1,
+      "title_first_line": "学科带教",
+      "has_done": false
+    },
+    {
+      "id": 22,
+      "week": 2,
+      "user": 1,
+      "title_first_line": "软件服务资质完善（学科重点、PM）",
+      "has_done": false
+    },
+    {
+      "id": 23,
+      "week": 2,
+      "user": 1,
+      "title_first_line": "PM 能力模型搭建、PM-PMO 角色认证",
+      "has_done": false
+    },
+    {
+      "id": 24,
+      "week": 2,
+      "user": 1,
+      "title_first_line": "mi-ICU 软件 DFS（配置工具需求主导方）、后续扩充 ER",
+      "has_done": false
+    },
+    {
+      "id": 25,
+      "week": 2,
+      "user": 1,
+      "title_first_line": "三瑞生态项目健康度 DFS 建设 - 瑞智生态材料输出",
+      "has_done": false
+    },
+    {
+      "id": 26,
+      "week": 2,
+      "user": 1,
+      "title_first_line": "AI智能体探索开发",
+      "has_done": false
+    },
+    {
+      "id": 27,
+      "week": 2,
+      "user": 1,
+      "title_first_line": "英语水平-自学（最迟年底考核）",
+      "has_done": false
+    },
+    {
+      "id": 28,
+      "week": 2,
+      "user": 1,
+      "title_first_line": "AI工具使用",
+      "has_done": false
+    },
+    {
+      "id": 31,
+      "week": 2,
+      "user": 4,
+      "title_first_line": "",
+      "has_done": false
+    }
+  ]
+}

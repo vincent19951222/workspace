@@ -1,0 +1,13 @@
+{
+  "port": 3210,
+  "host": "0.0.0.0",
+  "dataDir": "data",
+  "sessionDays": 30,
+  "weekAnchorDow": 1,
+  "initialPassword": "0000",
+  "minPasswordLength": 4,
+  "backupKeep": 30,
+  "backupHour": 3,
+  "loginMaxFails": 10,
+  "loginBlockMinutes": 15
+}

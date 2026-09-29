@@ -1,0 +1,14 @@
+{
+  "name": "isg-weekly",
+  "version": "1.0.0",
+  "description": "信息系统组周报看板服务（零依赖：Node + node:sqlite）",
+  "private": true,
+  "scripts": {
+    "start": "node server.js",
+    "test": "node test/regression.mjs",
+    "migrate": "node scripts/migrate-phase1.mjs"
+  },
+  "engines": {
+    "node": ">=22.13.0"
+  }
+}

@@ -1,0 +1,18 @@
+# Caddy 反向代理配置（自动 HTTPS，证书自动续期）
+# 用法：把 weekly.example.com 换成你的域名，然后：
+#   sudo cp Caddyfile /etc/caddy/Caddyfile && sudo systemctl reload caddy
+#
+# 前提：域名的 A 记录已指向本服务器公网 IP，且 80/443 端口已放行。
+
+weekly.example.com {
+	encode zstd gzip
+
+	# 静态资源与 API 全部转给 Node 服务
+	reverse_proxy 127.0.0.1:3210
+
+	header {
+		Strict-Transport-Security "max-age=31536000"
+		X-Content-Type-Options "nosniff"
+		Referrer-Policy "same-origin"
+	}
+}

@@ -1,0 +1,761 @@
+<!DOCTYPE html>
+<html lang="zh-CN"><head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>信息系统组工作小结 · 8.25</title>
+<style>
+  :root{
+    --pri:#E60012;
+    --pri-dark:#B00010;
+    --pri-deep:#8E000D;
+    --pri-soft:#FDF1F2;
+    --pri-border:#F0C7CB;
+    --ink:#1F2937;
+    --gray:#6B7280;
+    --line:#E5E7EB;
+    --bg:#F3F4F6;
+    --rose:#E11D48;
+    --amber:#FFF4E5;
+    --amber-bd:#F2D9A8;
+    --amber-tx:#C07A00;
+  }
+  *{margin:0;padding:0;box-sizing:border-box;}
+  body{font-family:"Microsoft YaHei","PingFang SC","Helvetica Neue",Arial,sans-serif;background:var(--bg);color:var(--ink);font-size:14px;line-height:1.6;}
+  /* 顶栏：红色渐变（同 PMLS-HIT 顶部红） */
+  .topbar{background:linear-gradient(135deg,#E60012,#B00010 62%,#8E000D);color:#fff;}
+  .topbar .inner{max-width:1160px;margin:0 auto;padding:16px 24px 0;}
+  .brand-row{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:14px;}
+  .brand{display:flex;align-items:center;gap:14px;}
+  .avatar{width:48px;height:48px;border-radius:50%;background:rgba(255,255,255,.18);border:1px solid rgba(255,255,255,.35);color:#fff;font-size:20px;font-weight:700;display:flex;align-items:center;justify-content:center;flex:none;}
+  .brand .t1{font-size:20px;font-weight:700;color:#fff;letter-spacing:1px;line-height:1.2;}
+  .brand .t2{font-size:12.5px;color:rgba(255,255,255,.85);letter-spacing:.5px;margin-top:2px;}
+  .meta{text-align:right;font-size:12.5px;color:rgba(255,255,255,.85);line-height:1.9;}
+  .meta b{color:#fff;font-size:14px;}
+  /* 成员切换标签 */
+  .member-tabs{display:flex;gap:10px;margin:16px 0 0;flex-wrap:wrap;}
+  .m-tab{background:rgba(255,255,255,.14);color:#fff;border:1px solid rgba(255,255,255,.3);padding:7px 22px;font-size:14px;font-weight:700;letter-spacing:.5px;cursor:pointer;border-radius:20px;transition:all .15s;}
+  .m-tab:hover{background:rgba(255,255,255,.26);}
+  .m-tab.on{background:#fff;color:var(--pri);border-color:#fff;box-shadow:0 2px 8px rgba(0,0,0,.15);}
+  /* 周标签 */
+  .tabs{display:flex;gap:8px;margin:12px 0 0;flex-wrap:wrap;align-items:center;padding-bottom:14px;}
+  .tab-wrap{display:inline-flex;align-items:center;gap:1px;position:relative;}
+  .tab-btn{background:rgba(255,255,255,.14);color:#fff;border:1px solid rgba(255,255,255,.3);padding:6px 15px;font-size:13px;font-weight:600;letter-spacing:.5px;cursor:pointer;border-radius:18px;transition:all .15s;display:inline-flex;align-items:center;gap:7px;}
+  .tab-btn:hover{background:rgba(255,255,255,.26);border-color:#fff;color:#fff;}
+  .tab-btn.on{background:#fff;color:var(--pri);border-color:#fff;}
+  .tab-btn .cnt{background:rgba(255,255,255,.22);color:#fff;font-size:11px;padding:0 8px;border-radius:10px;font-weight:500;}
+  .tab-btn.on .cnt{background:var(--pri-soft);color:var(--pri-dark);}
+  .tab-btn.add{border-style:dashed;color:#fff;}
+  .tab-x{border:none;background:transparent;color:rgba(255,255,255,.75);font-size:15px;cursor:pointer;padding:0 5px;line-height:1;font-weight:700;}
+  .tab-x:hover{color:#fff;}
+  .restore-wrap{display:inline-flex;align-items:center;gap:6px;margin-left:4px;}
+  .restore-wrap select{border:1px solid rgba(255,255,255,.4);border-radius:6px;padding:4px 8px;font-size:12.5px;color:#1F2937;outline:none;}
+  .edit-tools{display:flex;gap:8px;margin:0 0 4px;flex-wrap:wrap;align-items:center;padding-bottom:14px;}
+  .t-btn{background:#fff;border:1px solid rgba(0,0,0,.06);color:var(--ink);padding:6px 13px;border-radius:6px;cursor:pointer;font-size:12.5px;letter-spacing:.5px;transition:all .15s;}
+  .t-btn:hover{border-color:var(--pri);color:var(--pri-dark);}
+  .t-btn.pri{background:var(--pri);border-color:var(--pri);color:#fff;font-weight:700;}
+  .t-btn.pri:hover{background:var(--pri-dark);}
+  .t-btn.sm{padding:4px 10px;font-size:12px;}
+  body.edit-mode #btnEdit{background:#fff;color:var(--pri);border-color:#fff;font-weight:700;box-shadow:0 0 0 2px rgba(0,0,0,.08);}
+  /* 主体 */
+  .wrap{max-width:1160px;margin:0 auto;padding:18px 24px 10px;}
+  .edit-hint{background:var(--pri-soft);border:1px solid var(--pri-border);color:var(--pri-dark);padding:8px 14px;border-radius:6px;margin:0 0 14px;font-size:12.5px;}
+  .sum-card{background:#fff;border:1px solid var(--line);border-radius:8px;padding:14px 16px;margin-bottom:14px;box-shadow:0 1px 2px rgba(0,0,0,.03);}
+  .sum-head{display:flex;align-items:center;justify-content:space-between;margin-bottom:8px;}
+  .sum-label{font-size:13px;font-weight:700;color:var(--pri-dark);letter-spacing:.5px;}
+  .sum-val{font-size:13.5px;white-space:pre-wrap;}
+  .ph{color:#B5B5B5;}
+  /* AI 模块 */
+  .ai-card{background:var(--pri-soft);border:1px solid var(--pri-border);border-left:4px solid var(--pri);border-radius:8px;padding:14px 16px;margin-bottom:16px;}
+  .ai-head{display:flex;align-items:center;justify-content:space-between;margin-bottom:10px;}
+  .ai-title{font-size:14px;font-weight:700;color:var(--pri-dark);letter-spacing:.5px;display:flex;align-items:center;gap:8px;}
+  .ai-title .tag{background:var(--pri);color:#fff;font-size:10px;padding:1px 7px;border-radius:8px;letter-spacing:0;font-weight:600;}
+  .ai-grid{display:grid;grid-template-columns:1fr 1fr;gap:10px 14px;}
+  @media(max-width:760px){.ai-grid{grid-template-columns:1fr;}}
+  .ai-f label{font-size:11.5px;color:var(--gray);display:block;margin-bottom:2px;}
+  .ai-val{font-size:12.5px;background:#fff;border:1px solid var(--line);border-radius:6px;padding:8px 10px;white-space:pre-wrap;min-height:36px;}
+  /* KPI */
+  .kpis{display:grid;grid-template-columns:repeat(auto-fit,minmax(128px,1fr));gap:12px;margin-bottom:16px;}
+  .kpi{background:#fff;border:1px solid var(--line);border-radius:8px;padding:12px 14px;box-shadow:0 1px 2px rgba(0,0,0,.03);}
+  .kpi .n{font-size:24px;font-weight:800;color:var(--pri);line-height:1.2;}
+  .kpi .n span{font-size:12px;font-weight:400;color:var(--gray);margin-left:3px;}
+  .kpi .l{font-size:12px;color:var(--gray);margin-top:2px;}
+  .kpi.alt .n{color:#6B7280;}
+  /* 过滤 */
+  .filter-bar{display:flex;gap:8px;margin:0 0 14px;flex-wrap:wrap;align-items:center;}
+  .f-chip{background:#fff;border:1px solid var(--line);color:var(--gray);padding:5px 14px;border-radius:16px;cursor:pointer;font-size:12.5px;transition:all .15s;}
+  .f-chip:hover{border-color:var(--pri);color:var(--pri-dark);}
+  .f-chip.on{background:var(--pri);border-color:var(--pri);color:#fff;font-weight:600;}
+  /* 分区 */
+  .cat-sec{margin-bottom:20px;}
+  .sec-head{display:flex;align-items:center;justify-content:space-between;gap:10px;margin-bottom:10px;}
+  .sec-title{display:flex;align-items:center;gap:10px;font-size:15.5px;font-weight:700;letter-spacing:.5px;}
+  .sec-side{display:flex;align-items:center;gap:8px;}
+  .add-item-btn{background:#fff;border:1px dashed var(--pri);color:var(--pri-dark);padding:4px 12px;border-radius:6px;font-size:12px;cursor:pointer;flex:none;white-space:nowrap;}
+  .add-item-btn:hover{background:var(--pri-soft);}
+  .del-cat-btn{background:#fff;border:1px solid var(--rose);color:var(--rose);padding:4px 12px;border-radius:6px;font-size:12px;cursor:pointer;flex:none;white-space:nowrap;}
+  .del-cat-btn:hover{background:#FFF1F2;}
+  .status-sel{border:1px solid var(--pri);color:var(--ink);background:#fff;border-radius:3px;font-size:12px;padding:2px 6px;font-weight:600;cursor:pointer;outline:none;}
+  .sec-title::before{content:"";width:10px;height:10px;border-radius:3px;flex:none;background:var(--c,var(--pri));}
+  .sec-title small{font-size:12px;color:var(--gray);font-weight:400;letter-spacing:0;}
+  .pgrid{display:grid;grid-template-columns:repeat(auto-fit,minmax(340px,1fr));gap:14px;}
+  @media(max-width:820px){.pgrid{grid-template-columns:1fr;}}
+  /* 技术支持特殊布局 3/5 + 2/5 */
+  .tech-grid{display:grid;grid-template-columns:3fr 2fr;gap:14px;align-items:start;}
+  .tech-side{display:flex;flex-direction:column;gap:14px;}
+  @media(max-width:820px){.tech-grid{grid-template-columns:1fr;}}
+  .empty{margin:0 0 16px;}
+  .empty .inner{font-size:12.5px;color:#B5B5B5;background:#fff;border:1px dashed var(--line);border-radius:8px;padding:14px;}
+  /* 工作项卡片：左侧多色竖条 */
+  .pcard{background:#fff;border:1px solid var(--line);border-left:4px solid var(--c,var(--pri));border-radius:8px;padding:14px 16px;display:flex;flex-direction:column;box-shadow:0 1px 2px rgba(0,0,0,.03);}
+  .pcard .pt{display:flex;align-items:flex-start;justify-content:space-between;gap:8px;flex-wrap:wrap;}
+  .pcard .nm{font-size:14px;font-weight:700;flex:1;min-width:0;}
+  .pcard .nm .seq{display:inline-block;background:var(--c,var(--pri));color:#fff;font-size:11px;font-weight:700;padding:1px 8px;border-radius:3px;margin-right:7px;vertical-align:2px;}
+  .pcard .tags{display:flex;gap:6px;align-items:center;flex-wrap:wrap;}
+  .badge{display:inline-block;padding:2px 10px;border-radius:3px;font-size:12px;font-weight:600;white-space:nowrap;}
+  .b-prog{background:var(--pri);color:#fff;}
+  .b-done{background:#fff;color:var(--pri-dark);border:1px solid var(--pri);}
+  .b-stop{background:#4B5563;color:#fff;}
+  .b-ok{background:var(--pri-soft);color:var(--pri-dark);border:1px solid var(--pri-border);}
+  .b-ai{background:#86198F;color:#fff;font-size:11px;padding:2px 8px;}
+  .flow-title{font-size:11.5px;color:var(--gray);margin:12px 0 6px;letter-spacing:.5px;}
+  .flow-title b{color:var(--pri-dark);}
+  .done-box{font-size:12.5px;background:#FAFAFA;border:1px solid var(--line);border-radius:6px;padding:9px 12px;white-space:pre-wrap;}
+  .done-box.empty{color:#B5B5B5;}
+  .block-box{font-size:12.5px;color:#8a3b00;background:var(--amber);border:1px solid var(--amber-bd);border-radius:6px;padding:9px 12px;white-space:pre-wrap;}
+  .pmeta{display:flex;flex-direction:column;margin:12px 0 0;background:#FAFAFA;border:1px solid var(--line);border-radius:6px;padding:9px 12px;}
+  .k{color:var(--gray);font-size:11.5px;display:block;}
+  .v{font-weight:600;}
+  .next-block{width:100%;}
+  .next-block .nv{min-height:46px;font-size:12.5px;white-space:pre-wrap;font-weight:400;background:#fff;border:1px dashed var(--line);border-radius:4px;padding:6px 8px;margin-top:2px;}
+  .meta-row{display:flex;justify-content:space-between;align-items:flex-end;gap:14px;margin-top:10px;flex-wrap:wrap;}
+  .mu{font-size:12.5px;}
+  .mu.owner{margin-left:auto;text-align:right;}
+  .card-actions{display:flex;gap:8px;justify-content:flex-end;margin-top:12px;}
+  .mini-edit{background:#fff;border:1px solid var(--pri);color:var(--pri-dark);padding:4px 12px;border-radius:6px;font-size:12px;cursor:pointer;}
+  .mini-edit:hover{background:var(--pri-soft);}
+  body.edit-mode [contenteditable="true"]{outline:1px dashed var(--pri);outline-offset:2px;cursor:text;border-radius:4px;}
+  body.edit-mode [contenteditable="true"]:hover{background:#FEF0F1;}
+  body.edit-mode [contenteditable="true"]:focus{outline:1.5px solid var(--pri);background:#FEF0F1;box-shadow:0 0 0 3px rgba(230,0,18,.12);}
+  .note{font-size:12px;color:var(--gray);background:#fff;border:1px dashed var(--pri-border);border-radius:8px;padding:10px 14px;margin-top:10px;white-space:pre-wrap;}
+  .note b{color:var(--pri-dark);}
+  .note-head{display:flex;align-items:center;justify-content:space-between;margin-bottom:6px;}
+  /* 弹窗 */
+  .modal-backdrop{position:fixed;top:0;left:0;right:0;bottom:0;background:rgba(17,24,39,.5);z-index:1000;display:flex;align-items:center;justify-content:center;padding:20px;}
+  .modal-backdrop[hidden]{display:none !important;}
+  .modal{background:#fff;border-radius:10px;max-width:760px;width:100%;max-height:90vh;display:flex;flex-direction:column;box-shadow:0 12px 40px rgba(0,0,0,.25);overflow:hidden;}
+  .modal-head{background:linear-gradient(90deg,var(--pri) 0%,var(--pri-deep) 100%);color:#fff;padding:12px 18px;font-size:15px;font-weight:700;letter-spacing:.5px;}
+  .modal-body{padding:16px 18px;display:grid;grid-template-columns:1fr 1fr;gap:12px 16px;overflow-y:auto;min-height:0;}
+  @media(max-width:640px){.modal-body{grid-template-columns:1fr;}}
+  .mf{display:flex;flex-direction:column;gap:4px;}
+  .mf.full{grid-column:1/-1;}
+  .mf label{font-size:12px;color:var(--gray);}
+  .mf input,.mf select,.mf textarea{border:1px solid #D1D5DB;border-radius:6px;padding:7px 9px;font-size:13px;font-family:inherit;color:var(--ink);outline:none;background:#fff;}
+  .mf input:focus,.mf select:focus,.mf textarea:focus{border-color:var(--pri);box-shadow:0 0 0 2px rgba(230,0,18,.12);}
+  .modal-foot{display:flex;align-items:center;gap:10px;padding:12px 18px;border-top:1px solid var(--line);background:#FAFAFA;}
+  .m-btn{border:1px solid #D1D5DB;background:#fff;color:var(--ink);padding:8px 20px;border-radius:6px;cursor:pointer;font-size:13px;}
+  .m-btn.primary{background:var(--pri);border-color:var(--pri);color:#fff;font-weight:600;}
+  .m-btn.primary:hover{background:var(--pri-dark);}
+  .m-btn.danger{background:#fff;color:var(--rose);border-color:var(--rose);}
+  .m-btn.danger:hover{background:#FFF1F2;}
+  footer{background:#fff;border-top:1px solid var(--line);margin-top:10px;padding:14px 0 20px;color:var(--gray);font-size:12px;}
+  footer .inner{max-width:1160px;margin:0 auto;padding:0 24px;display:flex;justify-content:space-between;flex-wrap:wrap;gap:6px;}
+  .print-btn{position:fixed;right:16px;bottom:16px;background:var(--pri);color:#fff;border:none;border-radius:6px;padding:6px 12px;font-size:12px;cursor:pointer;box-shadow:0 2px 8px rgba(230,0,18,.3);}
+  .print-btn:hover{background:var(--pri-dark);}
+  #toast{display:none;position:fixed;top:18px;left:50%;transform:translateX(-50%);background:rgba(31,41,55,.92);color:#fff;padding:9px 18px;border-radius:6px;font-size:13px;z-index:2000;}
+  @media print{.print-btn{display:none;}.edit-tools,.member-tabs{display:none!important;}}
+</style>
+</head>
+<body>
+
+<div class="topbar">
+  <div class="inner">
+    <div class="brand-row">
+      <div class="brand">
+        <div class="avatar">组</div>
+        <div>
+          <div class="t1">信息系统组工作小结</div>
+          <div class="t2">每周工作小结 · 数据截至 2026-08-25（8.25 周）</div>
+        </div>
+      </div>
+      <div class="meta">
+        <div><b>当前周：<span id="weekLabel">8.25</span></b></div>
+        <div><span id="weekSummaryMeta">共 14 项工作</span></div>
+      </div>
+    </div>
+    <div class="member-tabs" id="memberTabs"></div>
+    <div class="tabs" id="weekTabs"></div>
+    <div class="edit-tools">
+      <button class="t-btn" id="btnEdit" onclick="toggleEdit()">编辑模式</button>
+      <button class="t-btn" onclick="addCat()">新增板块</button>
+      <button class="t-btn" onclick="exportWord()">导出 WORD</button>
+      <button class="t-btn" onclick="exportHTML()">导出 HTML</button>
+      <button class="t-btn" onclick="restoreLastSave()">恢复上一次保存数据</button>
+    </div>
+  </div>
+</div>
+
+<div class="wrap">
+  <div class="edit-hint" id="editHint" hidden=""><b>编辑模式已开启：</b>文字直接点击修改并自动保存；状态徽章可下拉切换；顶部可切换成员；「新增周」在周标签栏最左，每周可删除/恢复并彻底删除；每板块「+ 添加项目」可新增工作项，编辑模式下可「删除板块」。</div>
+
+  <div class="sum-card" id="summaryBox"></div>
+  <div class="ai-card" id="aiBox"></div>
+  <div class="kpis" id="kpiBox"></div>
+  <div class="filter-bar" id="filterBar"></div>
+  <div id="itemsBox"></div>
+
+  <div class="note"><div class="note-head"><b>下半年工作重点方向：</b></div><span id="focusBox"></span></div>
+</div>
+
+<footer>
+  <div class="inner">
+    <div>信息系统组工作小结 · 每周工作小结看板</div>
+    <div>数据源：工作计划8.25.xlsx · 8.25 周（刘志鹏 / 文品 / 陈珈佑）</div>
+  </div>
+</footer>
+
+<button class="print-btn" onclick="window.print()">导出 PDF</button>
+<div id="toast"></div>
+
+<div class="modal-backdrop" id="mBackdrop" hidden="">
+  <div class="modal">
+    <div class="modal-head" id="mTitle">编辑</div>
+    <div class="modal-body" id="mBody"></div>
+    <div class="modal-foot">
+      <button class="m-btn danger" id="mDel" onclick="delItem()">删除</button>
+      <span style="flex:1"></span>
+      <button class="m-btn" onclick="closeModal()">取消</button>
+      <button class="m-btn primary" onclick="saveModal()">保存</button>
+    </div>
+  </div>
+</div>
+
+<script>
+/* ================= 数据 ================= */
+let CATS = [
+  {name:'质量&需求管理', color:'#E11D48'},
+  {name:'新产品扩展', color:'#7C3AED'},
+  {name:'技术支持', color:'#2563EB'},
+  {name:'能力认证体系', color:'#D97706'},
+  {name:'DFS', color:'#0D9488'},
+  {name:'AI', color:'#DB2777'},
+  {name:'个人能力提升', color:'#64748B'}
+];
+const CAT_NAMES = CATS.map(c=>c.name);
+const catColor = n => (CATS.find(c=>c.name===n) || {}).color || '#64748B';
+const COLOR_POOL = ['#E11D48','#7C3AED','#2563EB','#D97706','#0D9488','#DB2777','#64748B','#0EA5E9','#22C55E','#F97316','#8B5CF6','#14B8A6'];
+const STATUS_OPTS = ['进行中','已完成','停滞'];
+const EMPTY_AI = () => ({aiAgent:'',aiTool:'',aiResult:'',aiNext:''});
+const emptyWeek = (label) => ({week:label, summary:'', ai:EMPTY_AI(), items:[]});
+
+const MEMBERS = ['刘志鹏','文品','陈珈佑'];
+let curMember = 0;
+
+let DATA = {
+  '刘志鹏': {
+    weeks: [
+      {
+        week: '8.25',
+        summary: '工作聚焦：禅道需求/Bug 管理与质量智能体平台建设；推进急诊、心电等重点项目技术支持；启动 ER/ECG 新产品服务体系搭建；梳理 DFS 与 AI 智能体探索。',
+        ai: {
+          aiAgent: 'AI 智能体探索开发：\n①SQL智能体——完成20%，已搭建基础框架\n②需求分析智能体（进行中）\n\n关联：质量管理智能体建设、质量QE单（见「质量&需求管理」）',
+          aiTool: 'AI 工具使用（个人能力提升）：持续学习并应用 AI 工具辅助文档整理、数据统计与日常工作提效',
+          aiResult: '',
+          aiNext: ''
+        },
+        items: [
+          {cat:'质量&需求管理', seq:'1', ai:false, title:'mi-ICU 禅道 BUG 定期评审与跟进，输出禅道 DFS 需求、后续扩充 ER\n（①统一和研发和PM的填写标准\n②统计超期的问题\n③质量问题上升）', status:'进行中', progress:0, done:'①禅道问题跟进\n----重症周问题跟进\n②禅道需求跟进\n----重症需求已按照项目集进行分类，可拉出项目集中全部需求\n\n下一步计划：理清禅道上需求和bug的管理优化内容清单\n1.26年需求分类、26年bug分类\n2.创建日期需要有年份，自动降序排列\n3.产品→需求，测试→bug\n4.需求中无项目字段，需要增加\n5.需求中无实施阶段：实施、试运行、上线、运维，需要增加', block:'', next:'', owner:'', updated:'', note:''},
+          {cat:'质量&需求管理', seq:'2', ai:true, title:'质量管理智能体建设、质量QE单', status:'进行中', progress:0, done:'①质量智能体平台\n1.质量平台模块设计：质量数据（总数、新增、已解决、待解决、已超期）\n2.质量数据逻辑结构：关注哪些参数，怎么计算？时效性？优先级？封闭率？各产品的占比？每个人跟进的质量问题？\n3.接口对接-禅道、QE单\n4.流程设计\n（1）国内：物联网-小程序（群聊机器人AI智能体）+禅道；信息系统-小程序+禅道\n（2）国际：物联网-QE单+手工记录+禅道；信息系统-QE单+手工记录+禅道', block:'', next:'', owner:'', updated:'', note:''},
+          {cat:'新产品扩展', seq:'1', ai:false, title:'ER新产品服务体系搭建', status:'进行中', progress:0, done:'', block:'', next:'', owner:'', updated:'', note:''},
+          {cat:'新产品扩展', seq:'2', ai:false, title:'ECG新产品服务体系搭建', status:'进行中', progress:0, done:'', block:'', next:'', owner:'', updated:'', note:''},
+          {cat:'技术支持', seq:'1', ai:false, title:'重点项目技术支持', status:'进行中', progress:0, done:'1.江苏省人民医院急诊项目\n①与季护士长、张护士长开展多轮需求沟通，完成急诊业务需求梳理及功能确认工作\n②开展急诊系统基础功能测试，验证核心功能实现情况；管路及皮肤同步ICU CIS配置，保持急重字典一体化\n③与IIH沟通预检分诊接口\n④对测试中发现的问题汇总整理并更新Bug修复清单，推动问题闭环处理\n⑤收集临床配置参数及护理模板资料，为系统配置及测试提供支持\n⑥120接口已获取，研发处理中\n\n2.陆河县人民医院心电项目\n①与子昕现场安装调试软件和网络问题，已完成\n②软件版本更新包已下载，代理商钟工已升级\n③心电图机设备到货，代理商安装中，还有四个卫生院和一个卫生站没安装R700，预计这周全部装好\n下一步：①送设备到乡村进行系统接入和培训 ②心电网络打通', block:'', next:'', owner:'', updated:'', note:''},
+          {cat:'技术支持', seq:'2', ai:false, title:'新人技术支持+新人带教', status:'进行中', progress:0, done:'', block:'', next:'', owner:'', updated:'', note:''},
+          {cat:'技术支持', seq:'3', ai:false, title:'学科带教', status:'进行中', progress:0, done:'', block:'', next:'', owner:'', updated:'', note:''},
+          {cat:'能力认证体系', seq:'1', ai:false, title:'软件服务资质完善（学科重点、PM）', status:'进行中', progress:0, done:'①CIS资质课程整理-（考核标准、资质内容），继续细化考核要点\n②辅助安装课程整理-（考核标准、资质内容），继续细化考核要点\n③WBS拆解-重症\n④整理重症的运维口试资质-7月30日下午完成学科口试资质，重症通过9/14', block:'', next:'', owner:'', updated:'', note:''},
+          {cat:'能力认证体系', seq:'2', ai:false, title:'PM 能力模型搭建、PM-PMO 角色认证\n收集竞品建设方案（东软、东华、麦迪、飞利浦）；整理迈瑞体系下 PM 能力模型、角色认证能力分级', status:'进行中', progress:0, done:'下一步计划：和PM对齐能力模型适用性', block:'', next:'', owner:'', updated:'', note:''},
+          {cat:'DFS', seq:'1', ai:false, title:'mi-ICU 软件 DFS（配置工具需求主导方）、后续扩充 ER', status:'进行中', progress:0, done:'①DFS整理：文书配置工具、报表的工具\n报表、文书、接口、功能、配置\n----梳理当前正常项目的DFS五项对应时效', block:'', next:'', owner:'', updated:'', note:''},
+          {cat:'DFS', seq:'2', ai:false, title:'三瑞生态项目健康度 DFS 建设 - 瑞智生态材料输出', status:'进行中', progress:0, done:'①流程文件：流程文件清单整理，输出计划\n②需求管理平台：需求评估，后续与中研平台对齐需求，明确计划和预算。已与胡诗琴同步，由洗工统一拉通进\n③梳理并更新流程文件清单：推进归档工作。指标数据更新补充，量化数据目前适用得分(瑞智)', block:'', next:'', owner:'', updated:'', note:''},
+          {cat:'AI', seq:'1', ai:true, title:'AI智能体探索开发', status:'进行中', progress:0, done:'①SQL智能体\n完成20%，搭建了基础框架\n②需求分析智能体', block:'', next:'', owner:'', updated:'', note:''},
+          {cat:'个人能力提升', seq:'', ai:false, title:'英语水平-自学（最迟年底考核）', status:'进行中', progress:0, done:'', block:'', next:'', owner:'', updated:'', note:''},
+          {cat:'个人能力提升', seq:'', ai:true, title:'AI工具使用', status:'进行中', progress:0, done:'', block:'', next:'', owner:'', updated:'', note:''}
+        ]
+      }
+    ],
+    focus: '下半年工作重点方向：①急诊项目学习为主②香港项目带教支持、③ICU质量和需求管理④国内薄弱ICU技术支持、⑤月度学科技术交流会、⑥英语补齐',
+    deleted: []
+  },
+  '文品': { weeks: [emptyWeek('8.25')], focus: '', deleted: [] },
+  '陈珈佑': { weeks: [emptyWeek('8.25')], focus: '', deleted: [] }
+};
+
+/* 当前成员视图的访问器（WEEKS/FOCUS/DELETED 自动指向当前成员） */
+const R = () => DATA[MEMBERS[curMember]];
+Object.defineProperty(window, 'WEEKS', { get: () => R().weeks, configurable: true });
+Object.defineProperty(window, 'FOCUS', { get: () => R().focus, set: v => { R().focus = v; }, configurable: true });
+Object.defineProperty(window, 'DELETED', { get: () => R().deleted, configurable: true });
+
+const LS_KEY = 'isg_report_001';
+const LS_SAVED = 'isg_report_saved_001';
+
+/* ================= 工具 ================= */
+const $ = id => document.getElementById(id);
+const esc = s => String(s == null ? '' : s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');
+const nl2br = s => esc(s).replace(/\n/g,'<br>');
+
+function badge(st){
+  const m = {'进行中':'b-prog','已完成':'b-done','停滞':'b-stop'};
+  return `<span class="badge ${m[st]||'b-prog'}">${esc(st||'进行中')}</span>`;
+}
+function statusCtl(p, idx){
+  if(document.body.classList.contains('edit-mode')){
+    return `<select class="status-sel" onchange="setStatus(${idx}, this.value)">${STATUS_OPTS.map(o=>`<option value="${o}"${p.status===o?' selected':''}>${esc(o)}</option>`).join('')}</select>`;
+  }
+  return badge(p.status);
+}
+function setStatus(idx, v){
+  const p = WEEKS[curWeek].items[idx]; if(!p) return;
+  p.status = v; saveLS(); renderAll();
+}
+function kpiRow(items){
+  return items.map(k=>`<div class="kpi ${k.alt?'alt':''}"><div class="n">${k.n}<span>${k.u||''}</span></div><div class="l">${k.l}</div></div>`).join('');
+}
+
+let curWeek = 0;
+let curFilter = '全部';
+let editCtx = null;
+
+/* ================= 渲染 ================= */
+function renderMemberTabs(){
+  const bar = $('memberTabs');
+  bar.innerHTML = MEMBERS.map((m,i)=>`<button class="m-tab ${i===curMember?'on':''}" data-mi="${i}">${esc(m)}</button>`).join('');
+  bar.querySelectorAll('.m-tab').forEach(b=>b.addEventListener('click',()=>switchMember(+b.dataset.mi)));
+}
+function switchMember(i){
+  if(i === curMember) return;
+  curMember = i;
+  curWeek = Math.min(curWeek, WEEKS.length - 1);
+  curFilter = '全部';
+  saveLS();
+  renderAll();
+}
+
+function renderWeekTabs(){
+  const bar = $('weekTabs');
+  let html = '<button class="tab-btn add" id="addWeekBtn">新增周</button>';
+  html += WEEKS.map((w,i)=>`<span class="tab-wrap"><button class="tab-btn ${i===curWeek?'on':''}" data-wi="${i}">${esc(w.week)}<span class="cnt">${w.items.length}</span></button><button class="tab-x" data-del="${i}" title="删除该周">×</button></span>`).join('');
+  if(DELETED.length){
+    html += `<span class="restore-wrap"><select id="restoreSel">${DELETED.map((w,i)=>`<option value="${i}">${esc(w.week)}</option>`).join('')}</select><button class="t-btn sm" onclick="restoreWeek()">恢复</button></span>`;
+  }
+  bar.innerHTML = html;
+  bar.querySelectorAll('.tab-btn[data-wi]').forEach(b=>b.addEventListener('click',()=>{ curWeek=+b.dataset.wi; renderAll(); }));
+  $('addWeekBtn').addEventListener('click', addWeek);
+  bar.querySelectorAll('.tab-x').forEach(b=>b.addEventListener('click',()=>deleteWeek(+b.dataset.del)));
+}
+
+function renderSummary(){
+  const w = WEEKS[curWeek];
+  const ce = document.body.classList.contains('edit-mode') ? ' contenteditable="true" data-sum="1"' : '';
+  $('summaryBox').innerHTML = `<div class="sum-head"><div class="sum-label">上周概述</div></div><div class="sum-val"${ce}>${nl2br(w.summary) || '<span class="ph">点击填写上周概述</span>'}</div>`;
+}
+
+function renderAi(){
+  const w = WEEKS[curWeek];
+  const em = document.body.classList.contains('edit-mode');
+  const ce = k => em ? ` contenteditable="true" data-ai="${k}"` : '';
+  const f = (k,label)=>`<div class="ai-f"><label>${label}</label><div class="ai-val"${ce(k)}>${nl2br(w.ai[k]) || '<span class="ph">（待填写）</span>'}</div></div>`;
+  $('aiBox').innerHTML = `<div class="ai-head"><div class="ai-title">AI 模块汇报<span class="tag">AI</span></div><div style="display:flex;gap:8px;"><button class="mini-edit" onclick="openAiEdit()">编辑 AI 模块</button></div></div><div class="ai-grid">${f('aiAgent','智能体/平台进展')}${f('aiTool','AI工具使用情况')}${f('aiResult','AI提效成果')}${f('aiNext','下周AI计划')}</div>`;
+}
+
+function renderKpi(){
+  const a = WEEKS[curWeek].items;
+  const cnt = st => a.filter(p=>p.status===st).length;
+  $('kpiBox').innerHTML = kpiRow([
+    {n:a.length,u:'项',l:'工作项'},
+    {n:cnt('进行中'),u:'项',l:'进行中'},
+    {n:cnt('已完成'),u:'项',l:'已完成',alt:true},
+    {n:cnt('停滞'),u:'项',l:'停滞',alt:true},
+    {n:a.filter(p=>p.ai).length,u:'项',l:'AI 相关事项',alt:true}
+  ]);
+}
+
+function renderFilterBar(){
+  const opts = ['全部', ...CAT_NAMES];
+  $('filterBar').innerHTML = opts.map(c=>`<button class="f-chip ${curFilter===c?'on':''}" data-f="${esc(c)}">${esc(c)}</button>`).join('');
+  $('filterBar').querySelectorAll('.f-chip').forEach(b=>b.addEventListener('click',()=>{ curFilter=b.dataset.f; renderFilterBar(); renderItems(); }));
+}
+
+function itemCard(p, idx){
+  const em = document.body.classList.contains('edit-mode');
+  const ce = k => em ? ` contenteditable="true" data-idx="${idx}" data-k="${k}"` : '';
+  const c = catColor(p.cat);
+  return `<div class="pcard" style="--c:${c}">
+    <div class="pt">
+      <div class="nm">${p.seq?('<span class="seq">'+esc(p.seq)+'</span>'):''}${nl2br(p.title)}</div>
+      <div class="tags">${p.ai?'<span class="badge b-ai">AI</span>':''}${statusCtl(p, idx)}<span class="badge b-ok"${ce('progress')}>${p.progress||0}%</span></div>
+    </div>
+    <div class="flow-title"><b>本周工作内容</b></div>
+    <div class="done-box"${ce('done')}>${nl2br(p.done) || '<span class="ph">（待填写）</span>'}</div>
+    ${p.block ? `<div class="flow-title"><b>卡点/风险</b></div><div class="block-box"${ce('block')}>${nl2br(p.block)}</div>` : ''}
+    <div class="pmeta">
+      <div class="next-block"><span class="k">下一步计划</span><div class="nv"${ce('next')}>${nl2br(p.next) || '<span class="ph">（待填写）</span>'}</div></div>
+      <div class="meta-row">
+        <div class="mu"><span class="k">最近更新</span><span class="v"${ce('updated')}>${nl2br(p.updated) || '—'}</span></div>
+        <div class="mu owner"><span class="k">责任人</span><span class="v"${ce('owner')}>${nl2br(p.owner) || '—'}</span></div>
+      </div>
+    </div>
+    <div class="card-actions">
+      <button class="mini-edit" onclick="openItemEdit(${idx})">编辑表单</button>
+    </div>
+  </div>`;
+}
+
+function renderItems(){
+  const w = WEEKS[curWeek];
+  const groups = {};
+  CATS.forEach(c=>groups[c.name]=[]);
+  w.items.forEach((it,i)=>{ (groups[it.cat]||(groups[it.cat]=[])).push({it,i}); });
+  const catsToShow = curFilter==='全部' ? CATS : CATS.filter(c=>c.name===curFilter);
+  const em = document.body.classList.contains('edit-mode');
+  let html = '';
+  catsToShow.forEach(c=>{
+    const arr = groups[c.name]||[];
+    const delBtn = em ? `<button class="del-cat-btn" data-delcat="${esc(c.name)}">删除板块</button>` : '';
+    const secHead = `<div class="cat-sec"><div class="sec-head"><div class="sec-title" style="--c:${c.color}">${esc(c.name)}<small>${arr.length} 项</small></div><div class="sec-side"><button class="add-item-btn" data-cat="${esc(c.name)}">+ 添加项目</button>${delBtn}</div></div>`;
+    if(c.name === '技术支持'){
+      const main = arr.find(x=>x.it.title==='重点项目技术支持');
+      const rest = arr.filter(x=>x.it.title!=='重点项目技术支持');
+      const mainHtml = main ? itemCard(main.it, main.i) : '<div class="empty"><div class="inner">暂无</div></div>';
+      const sideHtml = rest.length ? rest.map(({it,i})=>itemCard(it,i)).join('') : '<div class="empty"><div class="inner">暂无</div></div>';
+      html += secHead + `<div class="tech-grid"><div class="tech-main">${mainHtml}</div><div class="tech-side">${sideHtml}</div></div></div>`;
+    } else {
+      const body = arr.length ? arr.map(({it,i})=>itemCard(it,i)).join('') : '<div class="empty"><div class="inner">暂无工作项</div></div>';
+      html += secHead + `<div class="pgrid">${body}</div></div>`;
+    }
+  });
+  $('itemsBox').innerHTML = html;
+  $('itemsBox').querySelectorAll('.add-item-btn').forEach(b=>b.addEventListener('click',()=>openItemEdit(-1, b.dataset.cat)));
+  $('itemsBox').querySelectorAll('.del-cat-btn').forEach(b=>b.addEventListener('click',()=>deleteCat(b.dataset.delcat)));
+}
+
+function renderFoot(){
+  const em = document.body.classList.contains('edit-mode');
+  $('focusBox').outerHTML = `<span id="focusBox"${em?' contenteditable="true" data-focus="1"':''}>${nl2br(FOCUS)}</span>`;
+}
+
+function renderAll(){
+  const w = WEEKS[curWeek];
+  $('weekLabel').textContent = w.week;
+  $('weekSummaryMeta').textContent = `共 ${w.items.length} 项工作`;
+  renderMemberTabs();
+  renderWeekTabs();
+  renderSummary();
+  renderAi();
+  renderKpi();
+  renderFilterBar();
+  renderItems();
+  renderFoot();
+}
+
+/* ================= 编辑系统 ================= */
+const ITEM_FIELDS = [
+  {k:'cat', l:'工作大类', t:'select', o:CAT_NAMES},
+  {k:'seq', l:'子项序号', t:'text'},
+  {k:'title', l:'子项内容', t:'text', full:true},
+  {k:'status', l:'状态', t:'select', o:STATUS_OPTS},
+  {k:'progress', l:'进展(%)', t:'number'},
+  {k:'done', l:'本周工作内容', t:'textarea', full:true},
+  {k:'block', l:'卡点/风险', t:'textarea', full:true},
+  {k:'next', l:'下一步计划', t:'textarea', full:true},
+  {k:'owner', l:'责任人', t:'text'},
+  {k:'updated', l:'最近更新', t:'text'},
+  {k:'note', l:'备注', t:'text'}
+];
+const AI_FIELDS = [
+  {k:'aiAgent', l:'智能体/平台进展', t:'textarea', full:true},
+  {k:'aiTool', l:'AI工具使用情况', t:'textarea', full:true},
+  {k:'aiResult', l:'AI提效成果', t:'textarea', full:true},
+  {k:'aiNext', l:'下周AI计划', t:'textarea', full:true}
+];
+
+function fieldToHtml(f, v){
+  v = v === undefined || v === null ? '' : v;
+  let inp;
+  if(f.t === 'select'){
+    inp = '<select id="ef_'+f.k+'">' + f.o.map(o=>'<option value="'+esc(o)+'"'+(String(v)===String(o)?' selected':'')+'>'+esc(o)+'</option>').join('') + '</select>';
+  } else if(f.t === 'textarea'){
+    inp = '<textarea id="ef_'+f.k+'" rows="3">'+esc(v)+'</textarea>';
+  } else if(f.t === 'number'){
+    inp = '<input id="ef_'+f.k+'" type="number" value="'+esc(v)+'">';
+  } else {
+    inp = '<input id="ef_'+f.k+'" type="text" value="'+esc(v)+'">';
+  }
+  return '<div class="mf'+(f.full?' full':'')+'"><label>'+f.l+'</label>'+inp+'</div>';
+}
+
+function openItemEdit(idx, presetCat){
+  editCtx = {type:'item', idx};
+  const p = idx >= 0 ? WEEKS[curWeek].items[idx] : {cat: presetCat || CATS[0].name, status:'进行中'};
+  $('mBody').innerHTML = ITEM_FIELDS.map(f=>fieldToHtml(f, p[f.k])).join('');
+  $('mTitle').textContent = (idx >= 0 ? '编辑' : '新增') + ' · 工作项';
+  $('mDel').hidden = idx < 0;
+  $('mBackdrop').hidden = false;
+}
+function openAiEdit(){
+  editCtx = {type:'ai'};
+  $('mBody').innerHTML = AI_FIELDS.map(f=>fieldToHtml(f, WEEKS[curWeek].ai[f.k])).join('');
+  $('mTitle').textContent = '编辑 · AI 模块汇报';
+  $('mDel').hidden = true;
+  $('mBackdrop').hidden = false;
+}
+function closeModal(){ $('mBackdrop').hidden = true; editCtx = null; }
+function saveModal(){
+  if(!editCtx) return;
+  const w = WEEKS[curWeek];
+  if(editCtx.type === 'ai'){
+    AI_FIELDS.forEach(f=>{ const el = $('ef_'+f.k); if(el) w.ai[f.k] = el.value; });
+  } else {
+    let idx = editCtx.idx;
+    if(idx < 0){
+      w.items.push({cat:CATS[0].name, seq:'', ai:false, title:'', status:'进行中', progress:0, done:'', block:'', next:'', owner:'', updated:'', note:''});
+      idx = w.items.length - 1;
+    }
+    const p = w.items[idx];
+    ITEM_FIELDS.forEach(f=>{
+      const el = $('ef_'+f.k); if(!el) return;
+      let v = el.value;
+      if(f.t === 'number') v = v === '' ? 0 : Number(v);
+      p[f.k] = v;
+    });
+  }
+  closeModal();
+  saveLS();
+  renderAll();
+}
+function delItem(){
+  if(!editCtx || editCtx.type !== 'item' || editCtx.idx < 0) return;
+  if(!confirm('确认删除该工作项？')) return;
+  WEEKS[curWeek].items.splice(editCtx.idx, 1);
+  closeModal();
+  saveLS();
+  renderAll();
+}
+
+/* ======== 新增周（复制上周）+ 删除/恢复周 + 新增/删除板块 ======== */
+function nextWeekLabel(last){
+  const m = /^(\d{1,2})\.(\d{1,2})$/.exec(String(last||'').trim());
+  if(m){
+    const mo = parseInt(m[1],10), da = parseInt(m[2],10);
+    const d = new Date(2026, mo-1, da);
+    d.setDate(d.getDate() + 7);
+    return d.getMonth()+1 + '.' + d.getDate();
+  }
+  return last || '';
+}
+function addWeek(){
+  const last = WEEKS.length ? WEEKS[WEEKS.length-1] : null;
+  const label = prompt('请输入新周标签（默认复制上一周内容）：', nextWeekLabel(last ? last.week : '8.25'));
+  if(!label) return;
+  let summary='', ai=EMPTY_AI(), items=[];
+  if(last){
+    try{
+      summary = last.summary || '';
+      ai = JSON.parse(JSON.stringify(last.ai || EMPTY_AI()));
+      items = last.items.map(it=>JSON.parse(JSON.stringify(it)));
+      items.forEach(it=>{ it.done=''; it.block=''; it.updated=''; });
+    }catch(e){}
+  }
+  WEEKS.push({week:label.trim(), summary, ai, items});
+  curWeek = WEEKS.length - 1;
+  saveLS();
+  renderAll();
+  toast('已新增 ' + label.trim() + ' 周（复制上周）');
+}
+function deleteWeek(wi){
+  if(WEEKS.length <= 1){ alert('至少保留一周'); return; }
+  if(!confirm('确认删除 ' + WEEKS[wi].week + ' 周？可在「恢复」中找回或彻底删除')) return;
+  const [w] = WEEKS.splice(wi, 1);
+  DELETED.unshift(w);
+  if(curWeek >= WEEKS.length) curWeek = WEEKS.length - 1;
+  saveLS();
+  renderAll();
+}
+function restoreWeek(){
+  const sel = $('restoreSel');
+  const vi = sel ? +sel.value : 0;
+  const w = DELETED.splice(vi, 1)[0];
+  if(!w) return;
+  WEEKS.push(w);
+  curWeek = WEEKS.length - 1;
+  saveLS();
+  renderAll();
+  toast('已恢复 ' + w.week + ' 周');
+}
+function dropDeletedWeek(vi){
+  if(!confirm('彻底删除该周（不可恢复）？')) return;
+  DELETED.splice(vi, 1);
+  saveLS();
+  renderAll();
+  toast('已彻底删除');
+}
+function autoColor(){
+  const used = CATS.map(c=>c.color);
+  return COLOR_POOL.find(c=>!used.includes(c)) || '#E60012';
+}
+function addCat(){
+  const name = (prompt('请输入新板块（工作大类）名称：')||'').trim();
+  if(!name) return;
+  if(CATS.some(c=>c.name===name)){ alert('该板块已存在'); return; }
+  CATS.push({name, color:autoColor()});
+  CAT_NAMES.push(name);
+  saveLS();
+  renderAll();
+  toast('已新增板块：' + name);
+}
+function deleteCat(name){
+  if(!confirm('确认删除板块「' + name + '」？将移除该大类及其在当前成员当前周下的所有工作项。')) return;
+  const i = CATS.findIndex(c=>c.name===name);
+  if(i < 0) return;
+  CATS.splice(i, 1);
+  const j = CAT_NAMES.indexOf(name);
+  if(j >= 0) CAT_NAMES.splice(j, 1);
+  WEEKS.forEach(wk=>{ wk.items = wk.items.filter(it=>it.cat !== name); });
+  saveLS();
+  renderAll();
+  toast('已删除板块：' + name);
+}
+
+/* ================= 就地编辑（失焦自动保存） ================= */
+document.addEventListener('focusout', e=>{
+  const el = e.target;
+  if(!el || !el.dataset) return;
+  const w = WEEKS[curWeek];
+  const readText = () => (el.innerText || el.textContent || '').replace(/\u00a0/g,' ').trim();
+  let changed = false;
+  if(el.dataset.idx !== undefined && el.dataset.k){
+    const idx = +el.dataset.idx, k = el.dataset.k;
+    const p = w.items[idx]; if(!p) return;
+    let v = readText();
+    if(k === 'progress'){ v = parseInt(String(v).replace(/[^\d]/g,''), 10); if(isNaN(v) || v < 0) v = 0; if(v > 100) v = 100; }
+    p[k] = v; changed = true;
+  } else if(el.dataset.ai){
+    w.ai[el.dataset.ai] = readText(); changed = true;
+  } else if(el.dataset.sum){
+    w.summary = readText(); changed = true;
+  } else if(el.dataset.focus){
+    FOCUS = readText(); changed = true;
+  }
+  if(changed) saveLS();
+}, true);
+
+/* ================= 保存 / 恢复 / 持久化 ================= */
+let toastTimer = null;
+function toast(msg){
+  let t = $('toast');
+  if(!t){ t = document.createElement('div'); t.id='toast'; document.body.appendChild(t); }
+  t.textContent = msg; t.style.display = 'block';
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(()=>{ t.style.display = 'none'; }, 1800);
+}
+function stateData(){
+  return { DATA: JSON.parse(JSON.stringify(DATA)), CATS: JSON.parse(JSON.stringify(CATS)), curMember, t: Date.now() };
+}
+function saveLS(){
+  try{
+    const d = stateData();
+    localStorage.setItem(LS_KEY, JSON.stringify(d));
+    localStorage.setItem(LS_SAVED, JSON.stringify(d));
+  }catch(e){ console.warn('saveLS', e); }
+}
+function applyState(d){
+  if(d && d.DATA){
+    DATA = d.DATA;
+    MEMBERS.forEach(m=>{ if(!DATA[m]) DATA[m] = {weeks:[emptyWeek('8.25')], focus:'', deleted:[]}; });
+  }
+  if(d && Array.isArray(d.CATS) && d.CATS.length){ CATS = d.CATS; CAT_NAMES.splice(0, CAT_NAMES.length, ...CATS.map(c=>c.name)); }
+  if(d && typeof d.curMember === 'number' && d.curMember >= 0 && d.curMember < MEMBERS.length) curMember = d.curMember;
+  curWeek = Math.min(Math.max(curWeek, 0), WEEKS.length - 1);
+}
+function loadLS(){
+  try{
+    const raw = localStorage.getItem(LS_KEY);
+    if(!raw) return;
+    applyState(JSON.parse(raw));
+  }catch(e){ console.warn('loadLS', e); }
+}
+function restoreLastSave(){
+  try{
+    const raw = localStorage.getItem(LS_SAVED);
+    if(!raw){ alert('暂无可恢复的本地数据'); return; }
+    if(!confirm('恢复为上一次保存的数据？当前未保存的修改将丢失。')) return;
+    applyState(JSON.parse(raw));
+    saveLS();
+    renderAll();
+    toast('已恢复上一次保存的数据');
+  }catch(e){ alert('恢复失败'); }
+}
+
+/* ================= 编辑模式 / 导出 ================= */
+function toggleEdit(){
+  const on = !document.body.classList.contains('edit-mode');
+  document.body.classList.toggle('edit-mode', on);
+  $('btnEdit').textContent = on ? '编辑模式（开启）' : '编辑模式';
+  $('editHint').hidden = !on;
+  renderAll();
+}
+function currentHTML(){
+  let src = document.documentElement.outerHTML;
+  src = src.replace(/let DATA = \{[\s\S]*?\n\};/, () => 'let DATA = ' + JSON.stringify(DATA) + ';');
+  src = src.replace(/let CATS = \[[\s\S]*?\n\];/, () => 'let CATS = ' + JSON.stringify(CATS) + ';');
+  src = src.replace(/let curMember = \d+;/, () => 'let curMember = ' + curMember + ';');
+  src = src.replace(/const LS_KEY = '[^']*'/, () => "const LS_KEY = 'isg_report_" + Date.now() + "'");
+  src = src.replace(/const LS_SAVED = '[^']*'/, () => "const LS_SAVED = 'isg_report_saved_" + Date.now() + "'");
+  return src;
+}
+function exportHTML(){
+  const m = MEMBERS[curMember];
+  const blob = new Blob([currentHTML()], {type:'text/html;charset=utf-8'});
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob);
+  a.download = '信息系统组工作小结-' + m + '-' + WEEKS[curWeek].week + '-可编辑版.html';
+  document.body.appendChild(a); a.click(); a.remove();
+}
+function exportWord(){
+  const m = MEMBERS[curMember];
+  const w = WEEKS[curWeek];
+  const wt = s => esc(s).replace(/\n/g,'<br>');
+  let h = '<html xmlns:o="urn:schemas-microsoft-com:office:office" xmlns:w="urn:schemas-microsoft-com:office:word"><head><meta charset="utf-8"><style>body{font-family:微软雅黑,Microsoft YaHei;font-size:12pt;line-height:1.6;color:#1F2937;}h1{font-size:18pt;color:#E60012;border-bottom:2px solid #E60012;padding-bottom:6px;}h2{font-size:14pt;color:#B00010;margin-top:20px;}h3{font-size:12.5pt;margin:10px 0 4px;}</style></head><body>';
+  h += '<h1>信息系统组工作小结（' + esc(m) + ' · ' + esc(w.week) + ' 周）</h1>';
+  h += '<h2>上周概述</h2><p>' + (wt(w.summary)||'无') + '</p>';
+  h += '<h2>AI 模块汇报</h2>';
+  h += '<p><b>智能体/平台进展：</b>' + (wt(w.ai.aiAgent)||'无') + '</p>';
+  h += '<p><b>AI工具使用情况：</b>' + (wt(w.ai.aiTool)||'无') + '</p>';
+  h += '<p><b>AI提效成果：</b>' + (wt(w.ai.aiResult)||'无') + '</p>';
+  h += '<p><b>下周AI计划：</b>' + (wt(w.ai.aiNext)||'无') + '</p>';
+  CATS.forEach(c=>{
+    const arr = w.items.filter(it=>it.cat===c.name);
+    if(!arr.length) return;
+    h += '<h2>' + esc(c.name) + '</h2>';
+    arr.forEach(p=>{
+      h += '<h3>' + (p.seq ? esc(p.seq)+'、' : '') + wt(p.title) + '　<span style="color:#888">[' + esc(p.status||'进行中') + ']</span></h3>';
+      if(p.done) h += '<p><b>本周工作内容：</b><br>' + wt(p.done) + '</p>';
+      if(p.block) h += '<p><b>卡点/风险：</b><br>' + wt(p.block) + '</p>';
+      if(p.next) h += '<p><b>下一步计划：</b><br>' + wt(p.next) + '</p>';
+      if(p.owner) h += '<p><b>责任人：</b>' + esc(p.owner) + '</p>';
+    });
+  });
+  h += '<h2>下半年工作重点方向</h2><p>' + wt(FOCUS) + '</p>';
+  h += '</body></html>';
+  const blob = new Blob(['\ufeff'+h], {type:'application/msword;charset=utf-8'});
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob);
+  a.download = '信息系统组工作小结-' + m + '-' + w.week + '.doc';
+  document.body.appendChild(a); a.click(); a.remove();
+}
+
+$('mBackdrop').addEventListener('click', e=>{ if(e.target.id === 'mBackdrop') closeModal(); });
+document.addEventListener('keydown', e=>{ if(e.key === 'Escape') closeModal(); });
+
+loadLS();
+renderAll();
+</script>
+
+</body></html>
