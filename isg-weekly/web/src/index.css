@@ -1,0 +1,179 @@
+@import "tailwindcss";
+
+/* ============================================================
+   设计令牌（二期，按《周工作总结系统-二期前端方案》§2 定制）
+   中性 zinc 板 · 品牌红 #E60012 仅用于标识/主按钮/选中 tab/关键强调
+   状态三色：进行中 墨色 · 已完成 绿 · 停滞/卡点 琥珀
+   ============================================================ */
+
+:root {
+  --radius: 0.5rem;
+
+  --background: #ffffff;
+  --foreground: #18181b;
+  --card: #ffffff;
+  --card-foreground: #18181b;
+  --popover: #ffffff;
+  --popover-foreground: #18181b;
+
+  --primary: #e60012;
+  --primary-deep: #b70011;
+  --primary-foreground: #ffffff;
+
+  --secondary: #f4f4f5;
+  --secondary-foreground: #18181b;
+
+  --muted: #f4f4f5;
+  --muted-foreground: #71717a;
+
+  --accent: #f4f4f5;
+  --accent-foreground: #18181b;
+
+  --destructive: #e60012;
+  --destructive-foreground: #ffffff;
+
+  --border: #e4e4e7;
+  --input: #e4e4e7;
+  --ring: #a1a1aa;
+
+  /* 状态三色（徽章与分布条） */
+  --status-prog: #18181b;
+  --status-prog-soft: #f4f4f5;
+  --status-done: #15803d;
+  --status-done-soft: #f0fdf4;
+  --status-stop: #b45309;
+  --status-stop-soft: #fffbeb;
+}
+
+@theme inline {
+  --color-background: var(--background);
+  --color-foreground: var(--foreground);
+  --color-card: var(--card);
+  --color-card-foreground: var(--card-foreground);
+  --color-popover: var(--popover);
+  --color-popover-foreground: var(--popover-foreground);
+  --color-primary: var(--primary);
+  --color-primary-deep: var(--primary-deep);
+  --color-primary-foreground: var(--primary-foreground);
+  --color-secondary: var(--secondary);
+  --color-secondary-foreground: var(--secondary-foreground);
+  --color-muted: var(--muted);
+  --color-muted-foreground: var(--muted-foreground);
+  --color-accent: var(--accent);
+  --color-accent-foreground: var(--accent-foreground);
+  --color-destructive: var(--destructive);
+  --color-destructive-foreground: var(--destructive-foreground);
+  --color-border: var(--border);
+  --color-input: var(--input);
+  --color-ring: var(--ring);
+  --color-status-prog: var(--status-prog);
+  --color-status-prog-soft: var(--status-prog-soft);
+  --color-status-done: var(--status-done);
+  --color-status-done-soft: var(--status-done-soft);
+  --color-status-stop: var(--status-stop);
+  --color-status-stop-soft: var(--status-stop-soft);
+
+  --radius-sm: calc(var(--radius) - 4px);
+  --radius-md: calc(var(--radius) - 2px);
+  --radius-lg: var(--radius);
+  --radius-xl: calc(var(--radius) + 4px);
+
+  --font-sans: "Geist Sans", "PingFang SC", "Microsoft YaHei", system-ui,
+    -apple-system, "Segoe UI", "Helvetica Neue", Arial, sans-serif;
+}
+
+/* Geist 仅 latin 子集（中文回落到系统栈）；font-display: swap */
+@font-face {
+  font-family: "Geist Sans";
+  font-style: normal;
+  font-weight: 400;
+  font-display: swap;
+  src: url("/fonts/geist-sans-latin-400-normal.woff2") format("woff2");
+}
+@font-face {
+  font-family: "Geist Sans";
+  font-style: normal;
+  font-weight: 500;
+  font-display: swap;
+  src: url("/fonts/geist-sans-latin-500-normal.woff2") format("woff2");
+}
+@font-face {
+  font-family: "Geist Sans";
+  font-style: normal;
+  font-weight: 600;
+  font-display: swap;
+  src: url("/fonts/geist-sans-latin-600-normal.woff2") format("woff2");
+}
+@font-face {
+  font-family: "Geist Sans";
+  font-style: normal;
+  font-weight: 700;
+  font-display: swap;
+  src: url("/fonts/geist-sans-latin-700-normal.woff2") format("woff2");
+}
+
+body {
+  background: var(--background);
+  color: var(--foreground);
+  font-family: var(--font-sans);
+  font-size: 14px;
+  line-height: 1.7;
+  -webkit-font-smoothing: antialiased;
+}
+
+::selection {
+  background: rgba(230, 0, 18, 0.12);
+}
+
+.num {
+  font-variant-numeric: tabular-nums;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
+}
+
+/* ---------- 打印（导出 PDF，与一期等价） ---------- */
+@media print {
+  @page {
+    margin: 14mm 12mm;
+  }
+  body {
+    background: #fff;
+    font-size: 12px;
+  }
+  .no-print,
+  #toast-root {
+    display: none !important;
+  }
+  .main-wrap {
+    max-width: 100% !important;
+    padding: 0 !important;
+  }
+  .print-only {
+    display: block !important;
+  }
+  .print-title {
+    border-bottom: 2px solid #e60012;
+    padding-bottom: 8px;
+    margin-bottom: 16px;
+  }
+  .print-title .t {
+    font-size: 17px;
+    font-weight: 700;
+  }
+  .print-title .s {
+    font-size: 11px;
+    color: #666;
+    margin-top: 2px;
+  }
+  .entry {
+    break-inside: avoid;
+  }
+}

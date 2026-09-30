@@ -4,13 +4,13 @@
 module.exports = {
   members: ['李晓风', '文品', '刘志鹏', '陈珈佑'],
   categories: [
-    { name: '质量&需求管理', color: '#E11D48' },
-    { name: '新产品扩展', color: '#7C3AED' },
-    { name: '技术支持', color: '#2563EB' },
-    { name: '能力认证体系', color: '#D97706' },
-    { name: 'DFS', color: '#0D9488' },
-    { name: 'AI', color: '#DB2777' },
-    { name: '个人能力提升', color: '#64748B' }
+    { name: '质量&需求管理', color: '#BE3455' },
+    { name: '新产品扩展', color: '#C2610C' },
+    { name: '技术支持', color: '#A16207' },
+    { name: '能力认证体系', color: '#4D7C0F' },
+    { name: 'DFS', color: '#0F766E' },
+    { name: 'AI', color: '#1D4ED8' },
+    { name: '个人能力提升', color: '#6D28D9' }
   ],
   focus: {
     '刘志鹏': '下半年工作重点方向：①急诊项目学习为主②香港项目带教支持、③ICU质量和需求管理④国内薄弱ICU技术支持、⑤月度学科技术交流会、⑥英语补齐'

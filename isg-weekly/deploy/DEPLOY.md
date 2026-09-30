@@ -27,8 +27,8 @@ sudo apt-get update && sudo apt-get install -y caddy
 在本地（Windows）：
 
 ```bash
-# 打包（排除数据目录）
-tar --exclude='isg-weekly/data' -czf isg-weekly.tar.gz isg-weekly
+# 打包（排除数据目录与前端构建产物，dist 在服务器上构建；也可本地构建后随包上传）
+tar --exclude='isg-weekly/data' --exclude='isg-weekly/web/dist' --exclude='isg-weekly/web/node_modules' -czf isg-weekly.tar.gz isg-weekly
 scp isg-weekly.tar.gz user@你的服务器IP:~
 
 # 或直接 scp 整个目录
@@ -41,9 +41,11 @@ scp -r isg-weekly user@你的服务器IP:~
 cd ~ && tar xzf isg-weekly.tar.gz && cd isg-weekly
 ```
 
-## 3. 启动服务（pm2 守护 + 开机自启）
+## 3. 构建前端并启动服务（pm2 守护 + 开机自启）
 
 ```bash
+npm install               # 安装 web/ 前端依赖（有 package-lock.json，可复现）
+npm run build:web         # 产出 web/dist（config.json 的 webDir 默认指向这里）
 mkdir -p data/logs
 pm2 start deploy/ecosystem.config.js
 pm2 save
@@ -53,8 +55,10 @@ pm2 logs isg-weekly   # 看启动日志，确认 seed 导入
 
 首次启动会自动：
 - 创建 `data/isg.db`（SQLite）
-- 导入初始数据（3 名成员、7 个板块、8.25 周刘志鹏的 14 个工作项）
-- 自动补建本周（如 9.28 周），并复制上周骨架
+- 导入初始数据（4 名成员、7 个共享工作类目、8.25 周刘志鹏的 14 个事项，progress 存 NULL）
+- 按北京时间补建当前空白周（不复制任何上周内容）
+
+> 旧库升级见仓库根 README「数据迁移」：先 `migrate-phase1.mjs`（一期），后 `migrate-phase2-colors.mjs`（二期配色）。
 
 ## 4. 配置 HTTPS（Caddy + Let's Encrypt）
 
@@ -78,7 +82,7 @@ Caddy 会自动申请并续期证书。完成后访问 `https://你的域名` �
 | 数据备份 | 自动：每天 `config.json → backupHour` 点快照到 `data/backups/`（保留 30 份）；手动：页面上「导出全部数据」下载 JSON |
 | 恢复备份 | 停服务 → 用备份文件覆盖 `data/isg.db` → `pm2 restart isg-weekly` |
 | 修改端口/初始密码 | 编辑 `config.json` 后 `pm2 restart isg-weekly` |
-| 升级版本 | 覆盖 `server.js` / `src/` / `public/`（`data/` 不动）→ `pm2 restart isg-weekly` |
+| 升级版本 | 覆盖 `server.js` / `src/` / `web/`（`data/` 不动）→ `npm install && npm run build:web` → `pm2 restart isg-weekly`；若新前端异常，删除 `web/dist` 即回退到 `public/` 旧前端 |
 
 ## 6. 安全清单
 

@@ -1,0 +1,239 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>头版概念稿 · 信息系统组周报</title>
+<style>
+  :root{
+    --ink:#1C1917; --sub:#57534E; --faint:#A8A29E;
+    --hair:#E7E5E0; --hair-strong:#D6D3CE;
+    --red:#E60012; --red-deep:#B70011;
+    --amber:#B45309; --amber-soft:#FFFBEB;
+    --green:#15803D;
+    --bg:#FAFAF8; --paper:#FFFFFF;
+    --serif:"Songti SC","STSong","Noto Serif CJK SC","Noto Serif SC",serif;
+    --sans:"PingFang SC","Microsoft YaHei",system-ui,sans-serif;
+  }
+  *{margin:0;padding:0;box-sizing:border-box}
+  body{background:var(--bg);color:var(--ink);font-family:var(--sans);
+    font-size:14px;line-height:1.7;-webkit-font-smoothing:antialiased;padding:48px 24px 80px}
+  .page{max-width:1080px;margin:0 auto;background:var(--paper);
+    border:1px solid var(--hair);padding:0 64px 56px;
+    box-shadow:0 1px 2px rgba(28,25,23,.03),0 12px 40px rgba(28,25,23,.05)}
+
+  /* ---------- 概念稿标记 ---------- */
+  .concept-tag{position:fixed;top:14px;left:50%;transform:translateX(-50%);
+    font-size:11px;letter-spacing:.2em;color:var(--faint);background:var(--bg);
+    border:1px solid var(--hair);border-radius:99px;padding:3px 14px;z-index:9}
+
+  /* ---------- 刊头 ---------- */
+  .masthead{padding:36px 0 0}
+  .mast-meta{display:flex;justify-content:space-between;align-items:baseline;
+    font-size:11.5px;letter-spacing:.14em;color:var(--sub);padding-bottom:14px}
+  .mast-meta .dot{color:var(--red)}
+  .mast-title{display:flex;align-items:center;gap:22px;padding:6px 0 20px}
+  .seal{flex:none;width:52px;height:52px;background:var(--red);color:#fff;
+    font-family:var(--serif);font-size:26px;font-weight:700;
+    display:flex;align-items:center;justify-content:center;border-radius:6px}
+  h1{font-family:var(--serif);font-size:52px;font-weight:700;letter-spacing:.06em;line-height:1.1}
+  h1 .light{color:var(--faint);font-weight:400}
+  .mast-sub{font-size:12.5px;color:var(--sub);letter-spacing:.3em;padding-top:8px}
+  .rule-double{border-top:3px solid var(--ink);border-bottom:1px solid var(--ink);height:5px}
+  .dateline{display:flex;justify-content:space-between;align-items:center;
+    padding:12px 0;font-size:12.5px;color:var(--sub);border-bottom:1px solid var(--hair)}
+  .dateline b{color:var(--ink);font-weight:600}
+  .dateline .issue{font-variant-numeric:tabular-nums;letter-spacing:.06em}
+  .wk-nav{display:inline-flex;gap:6px;align-items:center;font-size:12px;color:var(--faint)}
+  .wk-nav span{cursor:pointer;padding:2px 8px;border-radius:4px}
+  .wk-nav span:hover{color:var(--ink);background:var(--bg)}
+
+  /* ---------- 编辑数字行 ---------- */
+  .figures{display:grid;grid-template-columns:repeat(5,1fr);
+    border-bottom:1px solid var(--hair)}
+  .fig{padding:26px 24px 22px;text-align:center}
+  .fig + .fig{border-left:1px solid var(--hair)}
+  .fig .n{font-family:var(--serif);font-size:52px;font-weight:600;line-height:1;
+    font-variant-numeric:tabular-nums}
+  .fig .n small{font-size:22px;color:var(--faint);font-weight:400}
+  .fig .l{margin-top:10px;font-size:11px;letter-spacing:.22em;color:var(--sub)}
+  .fig.green .n{color:var(--green)}
+  .fig.amber .n{color:var(--amber)}
+  .fig.alert{background:var(--amber-soft)}
+  .fig.alert .l{color:var(--amber)}
+
+  /* ---------- 本期关注 ---------- */
+  .kicker{display:flex;align-items:center;gap:12px;padding:30px 0 14px}
+  .kicker .k{font-size:11.5px;font-weight:700;letter-spacing:.3em;color:var(--red)}
+  .kicker .en{font-size:10.5px;letter-spacing:.18em;color:var(--faint)}
+  .kicker::after{content:"";flex:1;border-top:1px solid var(--hair)}
+  .attention{display:flex;align-items:baseline;gap:16px;padding:4px 0 8px;flex-wrap:wrap}
+  .attention .t{font-family:var(--serif);font-size:21px;font-weight:700}
+  .attention .badge{flex:none;font-size:11px;font-weight:600;color:var(--amber);
+    border:1px solid #EBD9B4;background:var(--amber-soft);border-radius:99px;padding:2px 10px}
+  .attention .meta{font-size:12.5px;color:var(--sub)}
+  .attention .meta b{color:var(--ink)}
+  .attention .go{margin-left:auto;font-size:12.5px;color:var(--red-deep);cursor:pointer}
+
+  /* ---------- 双栏分布 ---------- */
+  .columns{display:grid;grid-template-columns:1fr 1fr;gap:48px;
+    padding:8px 0 10px;border-bottom:1px solid var(--hair)}
+  .col h3{font-size:12px;font-weight:600;letter-spacing:.18em;color:var(--sub);
+    padding:22px 0 6px}
+  .col .note{font-size:11px;color:var(--faint);padding-bottom:12px}
+  .brow{display:flex;align-items:center;gap:12px;padding:9px 0;
+    border-top:1px dashed var(--hair)}
+  .brow .name{flex:none;width:110px;font-size:13px;display:flex;align-items:center;gap:8px}
+  .cdot{width:8px;height:8px;border-radius:50%;flex:none}
+  .brow .track{flex:1;height:3px;background:var(--hair);border-radius:2px;overflow:hidden}
+  .brow .fill{display:block;height:100%;background:var(--ink);border-radius:2px}
+  .brow .cnt{flex:none;width:24px;text-align:right;font-size:13px;font-weight:600;
+    font-variant-numeric:tabular-nums}
+  .brow .none{font-size:12px;color:var(--faint)}
+  .segb{flex:1;height:5px;border-radius:3px;overflow:hidden;display:flex;background:var(--hair)}
+  .segb i{display:block;height:100%}
+
+  /* ---------- 作者栏 ---------- */
+  .bylines{padding-top:6px}
+  .byline{display:grid;grid-template-columns:170px 1fr auto;gap:28px;
+    padding:24px 0;border-bottom:1px solid var(--hair);cursor:pointer;align-items:baseline}
+  .byline:last-child{border-bottom:none}
+  .byline .who .name{font-family:var(--serif);font-size:22px;font-weight:700}
+  .byline .who .count{font-size:11.5px;color:var(--faint);margin-top:4px;letter-spacing:.08em}
+  .byline .lede{font-size:13.5px;color:var(--sub);line-height:1.8;
+    display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
+  .byline .pieces{margin-top:10px;display:flex;flex-direction:column;gap:5px}
+  .byline .piece{font-size:13px;color:var(--ink);display:flex;gap:10px;align-items:baseline}
+  .byline .piece .no{font-family:var(--serif);color:var(--faint);font-size:12.5px;flex:none}
+  .byline .read{flex:none;font-size:12.5px;color:var(--sub);letter-spacing:.06em}
+  .byline:hover .read{color:var(--red-deep)}
+  .byline.empty .who .name{color:var(--faint)}
+  .byline .nobody{font-size:13px;color:var(--faint);font-style:normal}
+
+  /* ---------- 栏尾 ---------- */
+  .colophon{margin-top:34px;padding-top:14px;border-top:1px solid var(--hair);
+    display:flex;justify-content:space-between;font-size:11px;color:var(--faint);letter-spacing:.12em}
+
+  @media(max-width:860px){
+    .page{padding:0 24px 40px}
+    h1{font-size:36px}
+    .figures{grid-template-columns:repeat(2,1fr)}
+    .fig + .fig{border-left:none}
+    .columns{grid-template-columns:1fr;gap:0}
+    .byline{grid-template-columns:1fr}
+  }
+</style>
+</head>
+<body>
+<div class="concept-tag">概念稿 · 头版方向 · 仅示意</div>
+<div class="page">
+
+  <!-- 刊头 -->
+  <header class="masthead">
+    <div class="mast-meta">
+      <span>信息系统组 · 内部刊物 <span class="dot">·</span> 每周一刊</span>
+      <span>GROUP WEEKLY BULLETIN</span>
+    </div>
+    <div class="rule-double"></div>
+    <div class="mast-title">
+      <div class="seal">周</div>
+      <div>
+        <h1>组内周报 <span class="light">看板</span></h1>
+        <div class="mast-sub">李晓风 · 文品 · 刘志鹏 · 陈珈佑 联合供稿</div>
+      </div>
+    </div>
+    <div class="rule-double"></div>
+    <div class="dateline">
+      <span class="issue"><b>2026.9.28</b> 期 · 第 40 周</span>
+      <span class="wk-nav"><span>‹ 上一期</span><span>下一期 ›</span><span style="color:var(--red-deep);font-weight:600">最新一期</span></span>
+    </div>
+  </header>
+
+  <!-- 编辑数字行 -->
+  <section class="figures">
+    <div class="fig"><div class="n">3</div><div class="l">本 期 事 项</div></div>
+    <div class="fig green"><div class="n">1</div><div class="l">已 完 成</div></div>
+    <div class="fig"><div class="n">1</div><div class="l">进 行 中</div></div>
+    <div class="fig amber"><div class="n">1</div><div class="l">停 滞</div></div>
+    <div class="fig alert"><div class="n">2<small> / 4</small></div><div class="l">人 已 交 稿</div></div>
+  </section>
+
+  <!-- 本期关注 -->
+  <section>
+    <div class="kicker"><span class="k">本期关注</span><span class="en">ATTENTION</span></div>
+    <div class="attention">
+      <span class="badge">停滞</span>
+      <span class="t">需求分析智能体搭建</span>
+      <span class="meta"><b>李晓风</b> · 卡点：禅道接口权限申请未批复，联调环境不可用</span>
+      <span class="go">阅读全文 →</span>
+    </div>
+  </section>
+
+  <!-- 双栏分布 -->
+  <section class="columns">
+    <div class="col">
+      <h3>栏目分布</h3>
+      <div class="note">本期事项在各工作类目的分布</div>
+      <div class="brow"><span class="name"><i class="cdot" style="background:#BE3455"></i>质量&amp;需求管理</span><span class="track"><span class="fill" style="width:100%"></span></span><span class="cnt">1</span></div>
+      <div class="brow"><span class="name"><i class="cdot" style="background:#C2610C"></i>技术支持</span><span class="track"><span class="fill" style="width:100%"></span></span><span class="cnt">1</span></div>
+      <div class="brow" style="border-bottom:1px dashed var(--hair)"><span class="name"><i class="cdot" style="background:#1D4ED8"></i>AI</span><span class="track"><span class="fill" style="width:100%"></span></span><span class="cnt">1</span></div>
+    </div>
+    <div class="col">
+      <h3>作者交稿分布</h3>
+      <div class="note">条数不代表投入时长</div>
+      <div class="brow"><span class="name">李晓风</span><span class="segb"><i style="width:100%;background:#B45309"></i></span><span class="cnt">1</span></div>
+      <div class="brow"><span class="name">刘志鹏</span><span class="segb"><i style="width:50%;background:#15803D"></i><i style="width:50%;background:#D6D3CE"></i></span><span class="cnt">2</span></div>
+      <div class="brow"><span class="name" style="color:var(--faint)">文品</span><span class="none">未交稿</span><span class="cnt" style="color:var(--faint)">–</span></div>
+      <div class="brow" style="border-bottom:1px dashed var(--hair)"><span class="name" style="color:var(--faint)">陈珈佑</span><span class="none">未交稿</span><span class="cnt" style="color:var(--faint)">–</span></div>
+    </div>
+  </section>
+
+  <!-- 作者栏 -->
+  <section class="bylines">
+    <div class="kicker"><span class="k">本期作者</span><span class="en">CONTRIBUTORS</span></div>
+
+    <div class="byline">
+      <div class="who"><div class="name">刘志鹏</div><div class="count">本期 2 篇</div></div>
+      <div>
+        <div class="lede">工作聚焦：禅道需求与 Bug 管理，质量智能体平台建设；推进急诊、心电等重点项目技术支持。</div>
+        <div class="pieces">
+          <div class="piece"><span class="no">壹</span>mi-ICU 禅道 BUG 定期评审与跟进，输出禅道 DFS 需求</div>
+          <div class="piece"><span class="no">贰</span>质量管理智能体建设、质量 QE 单</div>
+        </div>
+      </div>
+      <div class="read">阅读全文 →</div>
+    </div>
+
+    <div class="byline">
+      <div class="who"><div class="name">李晓风</div><div class="count">本期 1 篇</div></div>
+      <div>
+        <div class="lede">推进需求分析智能体搭建，当前受接口权限审批阻塞。</div>
+        <div class="pieces">
+          <div class="piece"><span class="no">壹</span>需求分析智能体搭建</div>
+        </div>
+      </div>
+      <div class="read">阅读全文 →</div>
+    </div>
+
+    <div class="byline empty">
+      <div class="who"><div class="name">文品</div><div class="count">本期未交稿</div></div>
+      <div class="nobody">本期尚无汇报事项</div>
+      <div class="read">查看 →</div>
+    </div>
+
+    <div class="byline empty">
+      <div class="who"><div class="name">陈珈佑</div><div class="count">本期未交稿</div></div>
+      <div class="nobody">本期尚无汇报事项</div>
+      <div class="read">查看 →</div>
+    </div>
+  </section>
+
+  <!-- 栏尾 -->
+  <footer class="colophon">
+    <span>信息系统组 · 周报看板</span>
+    <span>数据截至 2026.9.30 · 仅统计本期已保存的有效事项</span>
+  </footer>
+
+</div>
+</body>
+</html>

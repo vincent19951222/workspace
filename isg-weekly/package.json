@@ -6,7 +6,9 @@
   "scripts": {
     "start": "node server.js",
     "test": "node test/regression.mjs",
-    "migrate": "node scripts/migrate-phase1.mjs"
+    "migrate": "node scripts/migrate-phase1.mjs",
+    "dev:web": "npm --prefix web run dev",
+    "build:web": "npm --prefix web run build"
   },
   "engines": {
     "node": ">=22.13.0"

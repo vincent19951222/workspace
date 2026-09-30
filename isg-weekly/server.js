@@ -17,7 +17,11 @@ seedIfEmpty(db, cfg);
 const router = buildRouter(db, cfg);
 scheduler.start(db, cfg);
 
-const PUBLIC_DIR = path.join(__dirname, 'public');
+/* 静态目录：优先 config.webDir（二期 React 构建产物）；目录或其 index.html 缺失时回退 public/（一期旧前端，可随时回退） */
+const webDirCfg = cfg.webDir ? path.resolve(__dirname, cfg.webDir) : null;
+const PUBLIC_DIR = (webDirCfg && fs.existsSync(path.join(webDirCfg, 'index.html')))
+  ? webDirCfg
+  : path.join(__dirname, 'public');
 
 const server = http.createServer(async (req, res) => {
   const url = new URL(req.url, 'http://localhost');

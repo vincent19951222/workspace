@@ -24,7 +24,8 @@ const ENTRY_FIELDS = ['summary'];
 const LEGACY_ENTRY_FIELDS = ['ai_agent', 'ai_tool', 'ai_result', 'ai_next'];
 /* 有效事项：类目存在，且标题、本周内容去空白后非空（与 JS trim 口径对齐） */
 const VALID_SQL = "cat_id IN (SELECT id FROM categories) AND TRIM(title, ' ' || char(9) || char(10) || char(13)) <> '' AND TRIM(done, ' ' || char(9) || char(10) || char(13)) <> ''";
-const COLOR_POOL = ['#E11D48', '#7C3AED', '#2563EB', '#D97706', '#0D9488', '#DB2777', '#64748B', '#0EA5E9', '#22C55E', '#F97316', '#8B5CF6', '#14B8A6'];
+/* 二期低饱和类目色板（方案 §6.3，展示色，全组共享类目按序取用） */
+const COLOR_POOL = ['#BE3455', '#C2610C', '#A16207', '#4D7C0F', '#0F766E', '#1D4ED8', '#6D28D9', '#52525B'];
 
 function buildRouter(db, cfg) {
   const router = new Router();
