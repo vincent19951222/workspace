@@ -21,9 +21,9 @@ import { useBoard } from "@/store"
 import { useModals } from "@/components/modal-context"
 import { cn } from "@/lib/utils"
 import { currentMonday } from "@/lib/format"
-import { copyText } from "@/lib/clipboard"
 import { orderMembers } from "@/lib/memberOrder"
 import { ExportMenu } from "@/components/ExportMenu"
+import { MindrayLogo } from "@/components/MindrayLogo"
 
 /* 全站统一内容容器：左右 gutter <768px 16px，md 24px，lg 40px */
 export const CONTAINER = "mx-auto max-w-[1400px] px-4 md:px-6 lg:px-10"
@@ -62,13 +62,8 @@ export function Shell() {
         <div className={cn(CONTAINER, "flex flex-wrap items-center gap-x-3 gap-y-2 py-3 sm:min-h-16")}>
           {/* 品牌标识 */}
           <div className="flex shrink-0 items-center gap-2.5">
-            <div className="flex size-9 flex-none items-center justify-center rounded-lg bg-primary text-[15px] font-bold text-white">
-              周
-            </div>
-            <div className="leading-tight">
-              <div className="text-[13px] font-bold">信息系统组</div>
-              <div className="text-[11px] text-zinc-500">周报看板</div>
-            </div>
+            <MindrayLogo />
+            <div className="text-[13px] leading-tight font-bold">信息系统组</div>
           </div>
           <div className="hidden sm:block sm:flex-1" />
 
@@ -132,10 +127,6 @@ export function Shell() {
           {/* 用户区 */}
           <Button variant="outline" size="sm" disabled={refreshing} onClick={() => void refreshCurrent()}>{refreshing ? "刷新中…" : "刷新"}</Button>
           <ExportMenu weekId={weekId} weekLabel={week?.label ?? ""} />
-          <Button variant="ghost" size="sm" onClick={async () => {
-            try { await copyText(location.href); toast("当前页面链接已复制，组员登录后可查看") }
-            catch { toast("复制失败，请复制浏览器地址栏中的链接") }
-          }}>复制链接</Button>
           <UserArea />
         </div>
 
@@ -163,7 +154,6 @@ export function Shell() {
 
       {/* 主内容：同一容器 */}
       <main className={cn("main-wrap", CONTAINER, "pt-6 pb-12 sm:pt-8 sm:pb-16")}>
-        {week && <p className="no-print mb-3 text-xs text-zinc-500">{week.date_anchor === currentMonday() ? "本周" : "历史周报"} · 他人更新后点击刷新即可查看</p>}
         {boardError && <div role="alert" className="no-print mb-4 rounded-md border p-3 text-sm">页面刷新失败：{boardError}<Button variant="outline" size="sm" disabled={refreshing} onClick={() => void refreshCurrent()}>重试刷新</Button></div>}
         {view === "all" ? <DashboardPage /> : <MemberPage />}
       </main>

@@ -161,7 +161,6 @@ export function DashboardPage() {
       {/* 页头 */}
       <PageHeader
         title="小组工作看板"
-        description="查看全组事项统计、成员进展与卡点 · 点击成员概览查看完整周报"
         actions={<>
           <Button onClick={() => void writeMyReport()}>写我的本周周报</Button>
           {notFilled > 0 && (
@@ -262,9 +261,6 @@ export function DashboardPage() {
         )}
       </section>
 
-      <div className="no-print mt-8 text-xs text-zinc-500">
-        每周一（北京时间）自动创建空白新周 · 事项保存后全组可见
-      </div>
     </div>
   )
 }

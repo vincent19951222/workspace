@@ -430,9 +430,6 @@ function MemberView({
                 </div>
               </section>
             )}
-            <div className="no-print px-1 text-xs text-zinc-500">
-              保存成功即对全组可见 · 历史周可由本人继续修改
-            </div>
           </div>
           <MemberSidebar items={m.items} updated={updated} onSelectItem={selectItem} />
         </div>
@@ -501,26 +498,26 @@ function ArticleEntry({
             </div>
           </div>
 
-          <div className="mt-3">
-            <div className="text-[11px] font-semibold tracking-[0.12em] text-zinc-500 uppercase">
+          <div className="report-block mt-4">
+            <div className="report-block-title">
               本周工作内容和进展
             </div>
-            <div className="mt-1.5 text-[14px] leading-[1.8] whitespace-pre-line">{it.done}</div>
+            <div className="text-[14px] leading-[1.8] whitespace-pre-line">{it.done}</div>
           </div>
           {it.block && (
-            <div className="mt-3 rounded-md border border-[#EBD9B4] bg-status-stop-soft px-4 py-3">
-              <div className="text-[11px] font-semibold tracking-[0.12em] text-status-stop uppercase">
+            <div className="report-block report-block--risk mt-3">
+              <div className="report-block-title">
                 卡点和风险
               </div>
-              <div className="mt-1 text-[14px] leading-[1.8] whitespace-pre-line">{it.block}</div>
+              <div className="text-[14px] leading-[1.8] whitespace-pre-line">{it.block}</div>
             </div>
           )}
           {it.next && (
-            <div className="mt-3">
-              <div className="text-[11px] font-semibold tracking-[0.12em] text-zinc-500 uppercase">
+            <div className="report-block mt-3">
+              <div className="report-block-title">
                 下周工作计划
               </div>
-              <div className="mt-1.5 text-[14px] leading-[1.8] whitespace-pre-line">{it.next}</div>
+              <div className="text-[14px] leading-[1.8] whitespace-pre-line">{it.next}</div>
             </div>
           )}
           {editing && (

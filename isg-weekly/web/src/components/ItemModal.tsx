@@ -286,8 +286,8 @@ export function ItemModal({
               placeholder="说明本周汇报的事项"
             />
           </div>
-          <div>
-            <label htmlFor="item-done" className="mb-1 block text-[13px] font-medium">
+          <div className="report-block">
+            <label htmlFor="item-done" className="report-block-title">
               本周工作内容和进展 <span className="text-primary">*</span>
             </label>
             <Textarea
@@ -362,8 +362,8 @@ export function ItemModal({
           </div>
 
           {!showRisk && <Button type="button" variant="ghost" size="sm" className="justify-self-start" aria-expanded={false} aria-controls="item-risk-fields" onClick={() => setShowRisk(true)}>添加卡点和风险</Button>}
-          {showRisk && <div id="item-risk-fields">
-            <label htmlFor="item-block" className="mb-1 block text-[13px] font-medium">
+          {showRisk && <div id="item-risk-fields" className="report-block report-block--risk">
+            <label htmlFor="item-block" className="report-block-title">
               卡点和风险
               {status === "停滞" && (
                 <span className="text-primary"> *</span>
@@ -377,8 +377,8 @@ export function ItemModal({
               placeholder="选填；状态为「停滞」时必填"
             />
           </div>}
-          <div>
-            <label htmlFor="item-next" className="mb-1 block text-[13px] font-medium">下周工作计划</label>
+          <div className="report-block">
+            <label htmlFor="item-next" className="report-block-title">下周工作计划</label>
             <Textarea
               id="item-next"
               rows={3}

@@ -138,6 +138,33 @@ body {
   font-variant-numeric: tabular-nums;
 }
 
+/* 事项内容分区：以统一的中性容器、标题和留白建立阅读层次。 */
+.report-block {
+  min-width: 0;
+  overflow-wrap: anywhere;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: #fafafa;
+  padding: 12px 14px;
+}
+
+.report-block-title {
+  display: block;
+  margin-bottom: 8px;
+  color: #52525b;
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1.5;
+}
+
+.report-block--risk .report-block-title {
+  color: var(--status-stop);
+}
+
+.report-block textarea {
+  background: var(--card);
+}
+
 @media (prefers-reduced-motion: reduce) {
   *,
   *::before,

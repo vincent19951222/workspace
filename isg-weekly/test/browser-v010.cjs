@@ -49,7 +49,7 @@ const { createWeek, currentAnchor } = require('../src/weeks');
       await new Promise(resolve => setTimeout(resolve, 100));
     }
     browser = await chromium.launch({ channel: 'chrome', headless: true });
-    const contextA = await browser.newContext({ viewport: { width: 1440, height: 1000 }, permissions: ['clipboard-read', 'clipboard-write'] });
+    const contextA = await browser.newContext({ viewport: { width: 1440, height: 1000 } });
     const contextB = await browser.newContext({ viewport: { width: 390, height: 844 } });
     const a = await contextA.newPage(); const b = await contextB.newPage();
     a.setDefaultTimeout(10000); b.setDefaultTimeout(10000);
@@ -299,9 +299,8 @@ const { createWeek, currentAnchor } = require('../src/weeks');
     await a.unroute(`**/api/weeks/${weeks[0].id}/board`);
     passed('快速切周乱序响应不会覆盖当前周');
 
-    await button(a, '复制链接').click();
-    assert.equal(await a.evaluate(() => navigator.clipboard.readText()), a.url());
-    passed('复制链接保留周次和成员');
+    assert.equal(await button(a, '复制链接').count(), 0);
+    passed('顶栏移除复制链接按钮');
     await a.screenshot({ path: path.join(temporary, 'member-desktop.png'), fullPage: true });
     for (const width of [320, 390, 768, 1440]) {
       await b.setViewportSize({ width, height: 900 });

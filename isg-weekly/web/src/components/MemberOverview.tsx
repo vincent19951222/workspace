@@ -16,11 +16,11 @@ export function MemberOverview({ members, meId, onSelect }: {
       <h2 id="member-overview-title" className="text-[12px] font-semibold tracking-[0.08em] text-zinc-500">成员周报</h2>
       <span className="text-xs text-zinc-500">进展概览 · 点击查看完整周报</span>
     </div>
-    <div className="divide-y divide-border border-b border-border">
+    <div className="grid gap-3">
       {orderMembers(members).map(m => {
         const updated = [m.summary_updated_at, ...m.items.map(it => it.updated_at)].filter((stamp): stamp is string => !!stamp).sort().pop()
         return <button key={m.id} type="button" aria-label={`查看${m.name}的周报`} onClick={() => onSelect(m.id)}
-          className="group grid w-full min-w-0 items-start gap-x-7 gap-y-2 py-5 text-left outline-none transition-colors hover:bg-zinc-50 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring/50 sm:grid-cols-[150px_minmax(0,1fr)_auto]">
+          className="group grid w-full min-w-0 items-start gap-x-7 gap-y-2 rounded-lg border border-border bg-card px-4 py-5 text-left outline-none transition-colors hover:bg-zinc-50 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring/50 sm:grid-cols-[150px_minmax(0,1fr)_auto] sm:px-5">
           <div className="min-w-0">
             <div className={cn("text-[16px] font-bold [overflow-wrap:anywhere]", !m.items.length && "text-zinc-500")}>
               {m.name}{m.id === meId && <span className="ml-1.5 rounded-full bg-zinc-100 px-1.5 py-px align-middle text-[10px] font-medium text-zinc-500">我</span>}

@@ -5,6 +5,7 @@ import { useEffect, useRef, useState } from "react"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import { useBoard } from "@/store"
+import { MindrayLogo } from "@/components/MindrayLogo"
 
 export function LoginPage() {
   const { login } = useBoard()
@@ -40,9 +41,7 @@ export function LoginPage() {
     <div className="flex min-h-dvh items-center justify-center bg-background px-4 py-6">
       <div className="w-full max-w-[360px] rounded-xl border border-border bg-card px-8 py-9">
         <div className="flex flex-col items-center text-center">
-          <div className="flex size-10 items-center justify-center rounded-lg bg-primary text-lg font-bold text-white">
-            周
-          </div>
+          <MindrayLogo className="size-10" />
           <h1 className="mt-4 text-lg font-bold">信息系统组 · 周报看板</h1>
           <div className="mt-1 text-[13px] text-zinc-500">请登录后继续</div>
         </div>

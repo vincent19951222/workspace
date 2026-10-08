@@ -78,7 +78,7 @@ export async function buildReportHtml(board: Board, exportedAt: string, onProgre
       <head>
         <meta charSet="utf-8" />
         <meta name="viewport" content="width=device-width, initial-scale=1" />
-        <meta httpEquiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; font-src data:; script-src 'unsafe-inline'; base-uri 'none'; form-action 'none'" />
+        <meta httpEquiv="Content-Security-Policy" content="default-src 'none'; img-src data:; style-src 'unsafe-inline'; font-src data:; script-src 'unsafe-inline'; base-uri 'none'; form-action 'none'" />
         <title>信息系统组周报 · {board.week.label} 周</title>
         <style dangerouslySetInnerHTML={{ __html: styles + snapshotCss }} />
       </head>

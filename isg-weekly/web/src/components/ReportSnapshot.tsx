@@ -5,6 +5,7 @@ import { Card, CardContent, CardHeader } from "@/components/ui/card"
 import { fmtBeijing } from "@/lib/format"
 import { orderMembers } from "@/lib/memberOrder"
 import { cn } from "@/lib/utils"
+import { MindrayLogo } from "@/components/MindrayLogo"
 import type { Board, Category, Item, Member } from "@/types"
 
 const container = "mx-auto max-w-[1400px] px-4 md:px-6 lg:px-10"
@@ -18,7 +19,7 @@ export function ReportSnapshot({ board, exportedAt }: { board: Board; exportedAt
     <header className="snapshot-header sticky top-0 z-30 border-b border-border bg-background">
       <div className={cn(container, "flex flex-wrap items-center justify-between gap-3 py-3")}>
         <div className="flex items-center gap-2.5">
-          <div className="flex size-9 shrink-0 items-center justify-center rounded-lg bg-primary text-[15px] font-bold text-white">周</div>
+          <MindrayLogo />
           <div><div className="text-[13px] font-bold">信息系统组</div><div className="text-[11px] text-zinc-500">周报汇报</div></div>
         </div>
         <div className="text-sm font-semibold">{board.week.label} 周</div>
@@ -128,9 +129,9 @@ function ReportItem({ item: it, index, cat }: { item: Item; index: number; cat?:
           <h5 className="min-w-0 flex-1 basis-52 text-[15px] leading-6 font-semibold whitespace-pre-wrap"><CatChip name={cat?.name ?? "未分类"} color={cat?.color ?? "#52525B"} className="mr-2 max-w-full align-top whitespace-normal" />{it.title}</h5>
           <div className="flex items-center gap-2"><StatusBadge status={it.status} />{it.progress !== null && <span className="num rounded-full bg-zinc-100 px-2 py-0.5 text-xs text-zinc-600">{it.progress}%</span>}</div>
         </div>
-        <div className="mt-3"><h6 className="text-[11px] font-semibold text-zinc-500">本周工作内容和进展</h6><p className="mt-1.5 text-[14px] leading-[1.8] whitespace-pre-wrap">{it.done}</p></div>
-        {it.block.trim() && <div className="mt-3 rounded-md border border-[#EBD9B4] bg-status-stop-soft px-4 py-3"><h6 className="text-[11px] font-semibold text-status-stop">卡点和风险</h6><p className="mt-1 text-[14px] leading-[1.8] whitespace-pre-wrap">{it.block}</p></div>}
-        {it.next.trim() && <div className="mt-3"><h6 className="text-[11px] font-semibold text-zinc-500">下周工作计划</h6><p className="mt-1.5 text-[14px] leading-[1.8] whitespace-pre-wrap">{it.next}</p></div>}
+        <div className="report-block mt-4"><h6 className="report-block-title">本周工作内容和进展</h6><p className="text-[14px] leading-[1.8] whitespace-pre-wrap">{it.done}</p></div>
+        {it.block.trim() && <div className="report-block report-block--risk mt-3"><h6 className="report-block-title">卡点和风险</h6><p className="text-[14px] leading-[1.8] whitespace-pre-wrap">{it.block}</p></div>}
+        {it.next.trim() && <div className="report-block mt-3"><h6 className="report-block-title">下周工作计划</h6><p className="text-[14px] leading-[1.8] whitespace-pre-wrap">{it.next}</p></div>}
         {it.updated_at && <p className="mt-3 text-xs text-zinc-500">最近更新：{fmtBeijing(it.updated_at)}（北京时间）</p>}
       </div>
     </div>

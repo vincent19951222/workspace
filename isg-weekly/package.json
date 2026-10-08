@@ -1,6 +1,6 @@
 {
   "name": "isg-weekly",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "信息系统组周报看板服务（零依赖：Node + node:sqlite）",
   "private": true,
   "scripts": {
