@@ -3,3 +3,6 @@ node_modules/
 .DS_Store
 web/dist/
 web/node_modules/
+data/
+backup-pre-phase1/
+gui-test-screenshots/

@@ -93,4 +93,31 @@ function ensureSchema(db) {
   return applied;
 }
 
-module.exports = { ensureSchema };
+/* 0.1.0：旧记录逐条建立身份，不按同名合并；整个迁移原子执行。 */
+function ensureTaskSchema(db) {
+  if (db.prepare("SELECT 1 FROM meta WHERE key='tasks_v010'").get()) return;
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    db.exec(`CREATE TABLE IF NOT EXISTS tasks(
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      user_id INTEGER NOT NULL REFERENCES users(id),
+      created_at TEXT NOT NULL DEFAULT (datetime('now','localtime'))
+    )`);
+    if (!columnMap(db, 'items').task_id) {
+      db.exec('ALTER TABLE items ADD COLUMN task_id INTEGER REFERENCES tasks(id)');
+    }
+    const create = db.prepare('INSERT INTO tasks(user_id, created_at) VALUES(?,?)');
+    const link = db.prepare('UPDATE items SET task_id=? WHERE id=?');
+    for (const item of db.prepare('SELECT id,user_id,created_at FROM items WHERE task_id IS NULL ORDER BY id').all()) {
+      link.run(create.run(item.user_id, item.created_at).lastInsertRowid, item.id);
+    }
+    db.exec('CREATE UNIQUE INDEX IF NOT EXISTS idx_items_task_week ON items(user_id, week_id, task_id)');
+    db.prepare("INSERT INTO meta(key,value) VALUES('tasks_v010',?)").run(new Date().toISOString());
+    db.exec('COMMIT');
+  } catch (e) {
+    db.exec('ROLLBACK');
+    throw e;
+  }
+}
+
+module.exports = { ensureSchema, ensureTaskSchema };

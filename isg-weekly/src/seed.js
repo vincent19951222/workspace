@@ -1,5 +1,5 @@
 'use strict';
-/* 首次启动播种：成员 / 板块 / 8.25 周初始数据（来自静态页） */
+/* 首次启动：默认只建成员与类目；历史示例仅供显式开启的本地测试。 */
 
 const { makePasswordRecord } = require('./auth');
 const { withTransaction } = require('./db');
@@ -8,7 +8,7 @@ function seedIfEmpty(db, cfg) {
   const count = db.prepare('SELECT COUNT(*) AS c FROM users').get().c;
   if (count > 0) return false;
 
-  const data = require('./initial-data');
+  const data = cfg.includeDemoData === true ? require('./initial-data') : require('./bootstrap-data');
   withTransaction(db, () => {
     const insUser = db.prepare('INSERT INTO users(name, password_hash, salt, must_change, focus, sort_order) VALUES(?,?,?,?,?,?)');
     data.members.forEach((name, i) => {
@@ -38,13 +38,14 @@ function seedIfEmpty(db, cfg) {
             entry.ai.ai_agent || '', entry.ai.ai_tool || '',
             entry.ai.ai_result || '', entry.ai.ai_next || '');
         const insItem = db.prepare(`
-          INSERT INTO items(week_id, user_id, cat_id, seq, title, status, progress, done, block, next, owner, updated, note, is_ai, wide, sort_order)
-          VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`);
+          INSERT INTO items(week_id, user_id, cat_id, seq, title, status, progress, done, block, next, owner, updated, note, is_ai, wide, sort_order, task_id)
+          VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`);
         entry.items.forEach((it, i) => {
           insItem.run(weekId, uid, catIds[it.cat], it.seq || '', it.title || '',
             it.status || '进行中', it.progress == null ? null : it.progress, it.done || '', it.block || '',
             it.next || '', it.owner || '', it.updated || '', it.note || '',
-            it.is_ai ? 1 : 0, it.wide ? 1 : 0, i);
+            it.is_ai ? 1 : 0, it.wide ? 1 : 0, i,
+            db.prepare('INSERT INTO tasks(user_id) VALUES(?)').run(uid).lastInsertRowid);
         });
       }
     }

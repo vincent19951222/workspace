@@ -9,6 +9,7 @@ import {
   DialogFooter,
   DialogHeader,
   DialogTitle,
+  DialogDescription,
 } from "@/components/ui/dialog"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
@@ -21,24 +22,32 @@ import {
   SelectValue,
 } from "@/components/ui/select"
 import { toast } from "@/components/ui/sonner"
-import { api } from "@/lib/api"
+import { api, ApiError } from "@/lib/api"
 import { firstLine } from "@/lib/format"
-import { STATUS_OPTS, type Item } from "@/types"
+import { STATUS_OPTS, type Item, type ContinuationDraft, type Board } from "@/types"
 import { useBoard } from "@/store"
 import { useConfirm } from "@/components/ConfirmDialog"
+import { useDraft, useUnsaved } from "@/components/UnsavedChanges"
+import { useModals } from "@/components/modal-context"
 
 const MISSING = "__missing"
 
 export function ItemModal({
   target,
+  continuation,
+  suspended,
   onClose,
 }: {
   /* undefined = 关闭；null = 新增；Item = 编辑（含历史草稿完善） */
   target: Item | null | undefined
+  continuation: ContinuationDraft | null
+  suspended: boolean
   onClose: () => void
 }) {
   const { weekId, board, refreshBoard, refreshBootstrap } = useBoard()
   const confirm = useConfirm()
+  const { requestLeave } = useUnsaved()
+  const modals = useModals()
   const open = target !== undefined
 
   const isNew = target === null
@@ -59,6 +68,15 @@ export function ItemModal({
   const [newCat, setNewCat] = useState("")
   const [addingCat, setAddingCat] = useState(false)
   const initialized = useRef(false)
+  const targetWeek = useRef<number | null>(null)
+  const [targetLabel, setTargetLabel] = useState("")
+  const [baseline, setBaseline] = useState("")
+  const busy = useRef(false)
+  const [existingId, setExistingId] = useState<number | null>(null)
+  const [showNewCat, setShowNewCat] = useState(false)
+  const [showRisk, setShowRisk] = useState(false)
+  const [showMore, setShowMore] = useState(false)
+  const values = JSON.stringify([catId, status, title, done, block, next, progress, newCat])
 
   /* 每次打开时按目标事项重置表单 */
   useEffect(() => {
@@ -68,17 +86,29 @@ export function ItemModal({
     }
     if (initialized.current) return
     initialized.current = true
+    targetWeek.current = continuation?.week.id ?? weekId
+    setTargetLabel(continuation?.week.label ?? board?.week.label ?? "")
+    setExistingId(null)
     setErr("")
     setSaving(false)
     setNewCat("")
+    setShowNewCat(false)
+    setShowRisk(!!target?.block || (target ?? continuation?.source)?.status === "停滞")
+    setShowMore((target ?? continuation?.source)?.progress != null)
     if (target === null) {
-      setCatId(cats.length ? String(cats[0].id) : MISSING)
-      setStatus("进行中")
-      setTitle("")
+      const source = continuation?.source
+      const cat = source ? String(source.cat_id) : cats.length ? String(cats[0].id) : MISSING
+      const st = source?.status ?? "进行中"
+      const heading = source?.title ?? ""
+      const percent = source?.progress == null ? "" : String(source.progress)
+      setCatId(cat)
+      setStatus(st)
+      setTitle(heading)
       setDone("")
       setBlock("")
       setNext("")
-      setProgress("")
+      setProgress(percent)
+      setBaseline(JSON.stringify([cat, st, heading, "", "", "", percent, ""]))
     } else {
       setCatId(catMissing ? MISSING : String(target.cat_id))
       setStatus(STATUS_OPTS.includes(target.status as (typeof STATUS_OPTS)[number]) ? target.status : "进行中")
@@ -87,9 +117,10 @@ export function ItemModal({
       setBlock(target.block ?? "")
       setNext(target.next ?? "")
       setProgress(target.progress !== null && target.progress !== undefined ? String(target.progress) : "")
+      setBaseline(JSON.stringify([catMissing ? MISSING : String(target.cat_id), STATUS_OPTS.includes(target.status as (typeof STATUS_OPTS)[number]) ? target.status : "进行中", target.title ?? "", target.done ?? "", target.block ?? "", target.next ?? "", target.progress == null ? "" : String(target.progress), ""]))
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [target])
+  }, [target, continuation])
 
   const [progressHint, setProgressHint] = useState("")
   useEffect(() => {
@@ -109,6 +140,7 @@ export function ItemModal({
 
   const onStatusChange = (v: string) => {
     setStatus(v)
+    if (v === "停滞") setShowRisk(true)
     /* 已填写百分比的事项改为「已完成」时，前端即时归一为 100% */
     if (v === "已完成" && progress.trim() !== "") {
       setProgress("100")
@@ -117,6 +149,7 @@ export function ItemModal({
   }
 
   const doAddCat = async () => {
+    if (addingCat || saving) return
     const name = newCat.trim()
     if (!name) {
       toast("请输入类目名称")
@@ -129,6 +162,7 @@ export function ItemModal({
       setCatId(String(r.id))
       toast(`已添加类目「${name}」`)
       setNewCat("")
+      setShowNewCat(false)
     } catch (e) {
       toast(e instanceof Error ? e.message : String(e))
     } finally {
@@ -158,33 +192,56 @@ export function ItemModal({
     return body
   }
 
-  const doSave = async () => {
+  const doSave = async (): Promise<boolean> => {
+    if (busy.current) return false
     setErr("")
     let body: Record<string, unknown>
     try {
       body = collect()
     } catch (e) {
       setErr(e instanceof Error ? e.message : String(e))
-      return
+      return false
     }
     setSaving(true)
+    busy.current = true
     try {
       if (isNew) {
-        await api("/api/items", { method: "POST", body: { weekId, ...body } })
+        await api("/api/items", { method: "POST", body: { weekId: targetWeek.current, ...body, ...(continuation ? { task_id: continuation.source.task_id } : {}) } })
       } else {
         await api(`/api/items/${item!.id}`, { method: "PUT", body })
       }
       onClose()
-      toast(isNew ? "事项已保存" : "修改已保存")
-      await refreshBoard(true)
+      setBaseline(values)
+      const refreshed = await refreshBoard(true)
+      toast(refreshed ? (isNew ? "事项已保存" : "修改已保存") : "已保存，页面刷新失败，请点击刷新重试")
+      return true
     } catch (e) {
       setErr(e instanceof Error ? e.message : String(e))
+      if (e instanceof ApiError && e.existingItemId) setExistingId(e.existingItemId)
+      return false
     } finally {
       setSaving(false)
+      busy.current = false
     }
   }
 
+  useDraft("item", { dirty: open && initialized.current && values !== baseline, busy: open && (saving || addingCat), save: doSave,
+    discard: () => { setBaseline(values); onClose() } })
+  const close = async () => { if (await requestLeave("item")) onClose() }
+  const openExisting = async () => {
+    if (!existingId || !await requestLeave("item")) return
+    try {
+      const latest = await api<Board>(`/api/weeks/${targetWeek.current}/board`)
+      const member = latest.members.find(m => m.items.some(it => it.id === existingId) || m.drafts?.some(it => it.id === existingId))
+      const found = [...member?.items ?? [], ...member?.drafts ?? []].find(it => it.id === existingId)
+      if (!found) throw new Error("已有记录已删除，请刷新后重试")
+      initialized.current = false
+      modals.openItem(found)
+    } catch (e) { toast(e instanceof Error ? e.message : String(e)) }
+  }
+
   const doDelete = async () => {
+    if (busy.current) return
     if (
       !(await confirm(
         "删除事项",
@@ -192,30 +249,62 @@ export function ItemModal({
       ))
     )
       return
+    busy.current = true
+    setSaving(true)
     try {
       await api(`/api/items/${item!.id}`, { method: "DELETE" })
       onClose()
-      toast("已删除事项")
-      await refreshBoard(true)
+      toast(await refreshBoard(true) ? "已删除事项" : "已删除，页面刷新失败，请重试刷新")
     } catch (e) {
       toast("删除失败：" + (e instanceof Error ? e.message : String(e)))
-    }
+    } finally { busy.current = false; setSaving(false) }
   }
 
   return (
-    <Dialog open={open} onOpenChange={(o) => { if (!o) onClose() }}>
-      <DialogContent className="sm:max-w-xl">
+    <Dialog open={open && !suspended} onOpenChange={(o) => { if (!o) void close() }}>
+      <DialogContent className="max-h-[90dvh] overflow-y-auto sm:max-w-xl">
         <DialogHeader>
-          <DialogTitle>{isNew ? "新增事项" : "编辑事项"}</DialogTitle>
+          <DialogTitle>{continuation ? "继续已有事项" : isNew ? "新增事项" : "编辑事项"} · {targetLabel} 周</DialogTitle>
+          <DialogDescription>明确保存后全组可见；本周内容和历史周各自保留。</DialogDescription>
         </DialogHeader>
-        <div className="grid gap-3">
+        {continuation && <details className="rounded-md border p-3 text-sm">
+          <summary className="cursor-pointer">上次记录 · {continuation.sourceLabel} 周（只读参考）</summary>
+          <div className="mt-2 whitespace-pre-line">{continuation.source.done}</div>
+          {continuation.source.block && <p className="mt-2 whitespace-pre-line">卡点：{continuation.source.block}</p>}
+          {continuation.source.next && <p className="mt-2 whitespace-pre-line">计划：{continuation.source.next}</p>}
+        </details>}
+        <fieldset disabled={saving || addingCat} className="grid min-w-0 gap-3">
+          <div>
+            <label htmlFor="item-title" className="mb-1 block text-[13px] font-medium">
+              标题 <span className="text-primary">*</span>
+            </label>
+            <Textarea
+              id="item-title"
+              rows={2}
+              value={title}
+              onChange={(e) => setTitle(e.target.value)}
+              placeholder="说明本周汇报的事项"
+            />
+          </div>
+          <div>
+            <label htmlFor="item-done" className="mb-1 block text-[13px] font-medium">
+              本周工作内容和进展 <span className="text-primary">*</span>
+            </label>
+            <Textarea
+              id="item-done"
+              rows={6}
+              value={done}
+              onChange={(e) => setDone(e.target.value)}
+              placeholder="只有标题而没有本周内容的事项不会进入周报"
+            />
+          </div>
           <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
             <div>
-              <label className="mb-1 block text-[13px] font-medium">
+              <label htmlFor="item-category" className="mb-1 block text-[13px] font-medium">
                 工作类目 <span className="text-primary">*</span>
               </label>
               <Select value={catId} onValueChange={setCatId}>
-                <SelectTrigger>
+                <SelectTrigger id="item-category" disabled={saving || addingCat}>
                   <SelectValue placeholder="选择工作类目" />
                 </SelectTrigger>
                 <SelectContent>
@@ -229,8 +318,10 @@ export function ItemModal({
                   ))}
                 </SelectContent>
               </Select>
-              <div className="mt-2 flex gap-1.5">
+              <Button type="button" variant="ghost" size="sm" className="mt-1" aria-expanded={showNewCat} aria-controls="new-category-fields" onClick={() => setShowNewCat(v => !v)}>新增类目</Button>
+              {showNewCat && <div id="new-category-fields" className="mt-2 flex gap-1.5">
                 <Input
+                  aria-label="新增类目名称"
                   value={newCat}
                   onChange={(e) => setNewCat(e.target.value)}
                   placeholder="新增类目（全组共享）"
@@ -246,14 +337,14 @@ export function ItemModal({
                 <Button size="sm" variant="outline" onClick={() => void doAddCat()} disabled={addingCat}>
                   添加
                 </Button>
-              </div>
+              </div>}
             </div>
             <div>
-              <label className="mb-1 block text-[13px] font-medium">
+              <label htmlFor="item-status" className="mb-1 block text-[13px] font-medium">
                 状态 <span className="text-primary">*</span>
               </label>
               <Select value={status} onValueChange={onStatusChange}>
-                <SelectTrigger>
+                <SelectTrigger id="item-status" disabled={saving || addingCat}>
                   <SelectValue />
                 </SelectTrigger>
                 <SelectContent>
@@ -270,54 +361,37 @@ export function ItemModal({
             </div>
           </div>
 
-          <div>
-            <label className="mb-1 block text-[13px] font-medium">
-              标题 <span className="text-primary">*</span>
-            </label>
-            <Textarea
-              rows={2}
-              value={title}
-              onChange={(e) => setTitle(e.target.value)}
-              placeholder="说明本周汇报的事项"
-            />
-          </div>
-          <div>
-            <label className="mb-1 block text-[13px] font-medium">
-              本周工作内容和进展 <span className="text-primary">*</span>
-            </label>
-            <Textarea
-              rows={6}
-              value={done}
-              onChange={(e) => setDone(e.target.value)}
-              placeholder="只有标题而没有本周内容的事项不会进入周报"
-            />
-          </div>
-          <div>
-            <label className="mb-1 block text-[13px] font-medium">
+          {!showRisk && <Button type="button" variant="ghost" size="sm" className="justify-self-start" aria-expanded={false} aria-controls="item-risk-fields" onClick={() => setShowRisk(true)}>添加卡点和风险</Button>}
+          {showRisk && <div id="item-risk-fields">
+            <label htmlFor="item-block" className="mb-1 block text-[13px] font-medium">
               卡点和风险
               {status === "停滞" && (
                 <span className="text-primary"> *</span>
               )}
             </label>
             <Textarea
+              id="item-block"
               rows={3}
               value={block}
               onChange={(e) => setBlock(e.target.value)}
               placeholder="选填；状态为「停滞」时必填"
             />
-          </div>
+          </div>}
           <div>
-            <label className="mb-1 block text-[13px] font-medium">下周工作计划</label>
+            <label htmlFor="item-next" className="mb-1 block text-[13px] font-medium">下周工作计划</label>
             <Textarea
+              id="item-next"
               rows={3}
               value={next}
               onChange={(e) => setNext(e.target.value)}
               placeholder="选填；已完成的事项无需硬填"
             />
           </div>
-          <div>
-            <label className="mb-1 block text-[13px] font-medium">进度百分比</label>
+          <Button type="button" variant="ghost" size="sm" className="justify-self-start" aria-expanded={showMore} aria-controls="item-more-fields" onClick={() => setShowMore(v => !v)}>{showMore ? "收起更多选项" : "更多选项（进度百分比）"}</Button>
+          {showMore && <div id="item-more-fields">
+            <label htmlFor="item-progress" className="mb-1 block text-[13px] font-medium">进度百分比</label>
             <Input
+              id="item-progress"
               type="number"
               min={0}
               max={100}
@@ -328,25 +402,26 @@ export function ItemModal({
               className="num"
             />
             <div className="mt-1 text-xs text-zinc-500">{progressHint}</div>
-          </div>
+          </div>}
           {err && (
-            <div className="rounded-md bg-status-stop-soft px-3 py-2 text-[13px] text-status-stop">
+            <div role="alert" className="rounded-md bg-status-stop-soft px-3 py-2 text-[13px] text-status-stop">
               {err}
+              {existingId && <Button variant="outline" size="sm" onClick={() => void openExisting()}>打开已有记录</Button>}
             </div>
           )}
-        </div>
+        </fieldset>
         <DialogFooter className="sm:justify-between">
           {!isNew && (
-            <Button variant="ghost" className="text-primary-deep hover:text-primary-deep" onClick={() => void doDelete()}>
+            <Button disabled={saving} variant="ghost" className="text-primary-deep hover:text-primary-deep" onClick={() => void doDelete()}>
               删除事项
             </Button>
           )}
           <div className="flex gap-2">
-            <Button variant="outline" onClick={onClose}>
+            <Button variant="outline" disabled={saving || addingCat} onClick={() => void close()}>
               取消
             </Button>
-            <Button onClick={() => void doSave()} disabled={saving}>
-              保存
+            <Button onClick={() => void doSave()} disabled={saving || addingCat}>
+              {saving ? "保存中…" : "保存"}
             </Button>
           </div>
         </DialogFooter>

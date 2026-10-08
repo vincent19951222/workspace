@@ -8,23 +8,26 @@ import { ItemModal } from "@/components/ItemModal"
 import { Toaster } from "@/components/ui/sonner"
 import { LoginPage } from "@/pages/LoginPage"
 import { Shell } from "@/pages/Shell"
+import { UnsavedProvider } from "@/components/UnsavedChanges"
+import { Button } from "@/components/ui/button"
 
 function Root() {
-  const { phase, boardError, me } = useBoard()
+  const { phase, boardError, me, boot } = useBoard()
   const modals = useModals()
 
   if (phase === "loading") {
     return (
-      <div className="flex min-h-screen items-center justify-center text-sm text-zinc-400">
-        {boardError ? `服务异常：${boardError}` : "加载中"}
+      <div className="flex min-h-dvh items-center justify-center text-sm text-zinc-400">
+        {boardError ? <div>服务异常：{boardError}<Button variant="outline" onClick={() => void boot()}>重试</Button></div> : "加载中"}
       </div>
     )
   }
-  if (phase === "guest") return <LoginPage />
+  if (phase === "guest" && !me) return <LoginPage />
 
   return (
     <>
-      <Shell />
+      {phase === "guest" && <div className="fixed inset-0 z-[100] overflow-auto bg-background"><LoginPage /></div>}
+      <div inert={phase === "guest"}><Shell /></div>
       {me?.mustChange && <PasswordModal forced />}
       {modals.passwordOpen && <PasswordModal />}
       {modals.catsOpen && (
@@ -33,7 +36,7 @@ function Root() {
       {modals.membersOpen && (
         <MembersModal open onOpenChange={(o) => { if (!o) modals.closeMembers() }} />
       )}
-      <ItemModal target={modals.itemTarget} onClose={modals.closeItem} />
+      <ItemModal target={modals.itemTarget} continuation={modals.continuation} suspended={phase === "guest"} onClose={modals.closeItem} />
       <Toaster />
     </>
   )
@@ -41,6 +44,7 @@ function Root() {
 
 export default function App() {
   return (
+    <UnsavedProvider>
     <BoardProvider>
       <ConfirmProvider>
         <ModalProvider>
@@ -48,5 +52,6 @@ export default function App() {
         </ModalProvider>
       </ConfirmProvider>
     </BoardProvider>
+    </UnsavedProvider>
   )
 }

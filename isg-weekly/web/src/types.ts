@@ -4,6 +4,7 @@ export interface Me {
   id: number
   name: string
   mustChange: boolean
+  canManageMembers: boolean
 }
 
 export interface User {
@@ -25,6 +26,7 @@ export interface Week {
 
 export interface Item {
   id: number
+  task_id: number | null
   user_id: number
   cat_id: number
   title: string
@@ -35,6 +37,19 @@ export interface Item {
   next: string
   sort_order: number
   updated_at: string | null
+}
+
+export interface Continuation {
+  task_id: number
+  source_week: Week
+  source_item: Item
+  current_item_id: number | null
+}
+
+export interface ContinuationDraft {
+  source: Item
+  week: Week
+  sourceLabel: string
 }
 
 export interface Member {

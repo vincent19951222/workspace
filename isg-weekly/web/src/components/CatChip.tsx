@@ -4,13 +4,14 @@ import { cn } from "@/lib/utils"
 export function CatChip({ name, color, className }: { name: string; color: string; className?: string }) {
   return (
     <span
+      title={name}
       className={cn(
         "inline-flex items-center rounded-full px-2 py-0.5 text-xs font-medium whitespace-nowrap",
         className
       )}
       style={{
         backgroundColor: `color-mix(in srgb, ${color} 11%, white)`,
-        color,
+        color: `color-mix(in srgb, ${color} 75%, var(--foreground))`,
       }}
     >
       {name}

@@ -20,6 +20,7 @@ export function LoginPage() {
   }, [])
 
   const doLogin = async () => {
+    if (busy) return
     if (!name.trim() || !password) {
       setErr("请输入姓名和密码")
       return
@@ -36,7 +37,7 @@ export function LoginPage() {
   }
 
   return (
-    <div className="flex min-h-screen items-center justify-center bg-background px-4">
+    <div className="flex min-h-dvh items-center justify-center bg-background px-4 py-6">
       <div className="w-full max-w-[360px] rounded-xl border border-border bg-card px-8 py-9">
         <div className="flex flex-col items-center text-center">
           <div className="flex size-10 items-center justify-center rounded-lg bg-primary text-lg font-bold text-white">
@@ -58,8 +59,9 @@ export function LoginPage() {
           className="mt-6 grid gap-3.5"
         >
           <div>
-            <label className="mb-1 block text-[13px] font-medium">姓名</label>
+            <label htmlFor="login-name" className="mb-1 block text-[13px] font-medium">姓名</label>
             <Input
+              id="login-name"
               ref={nameRef}
               value={name}
               onChange={(e) => setName(e.target.value)}
@@ -68,8 +70,9 @@ export function LoginPage() {
             />
           </div>
           <div>
-            <label className="mb-1 block text-[13px] font-medium">密码</label>
+            <label htmlFor="login-password" className="mb-1 block text-[13px] font-medium">密码</label>
             <Input
+              id="login-password"
               type="password"
               value={password}
               onChange={(e) => setPassword(e.target.value)}
@@ -81,7 +84,7 @@ export function LoginPage() {
             登 录
           </Button>
         </form>
-        <div className="mt-6 text-center text-xs text-zinc-400">
+        <div className="mt-6 text-center text-xs text-zinc-500">
           内部工具 · 平等互信 · 首次登录请修改初始密码
         </div>
       </div>

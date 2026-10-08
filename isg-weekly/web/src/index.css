@@ -112,6 +112,10 @@
   src: url("/fonts/geist-sans-latin-700-normal.woff2") format("woff2");
 }
 
+html {
+  scrollbar-gutter: stable;
+}
+
 body {
   background: var(--background);
   color: var(--foreground);
@@ -119,6 +123,11 @@ body {
   font-size: 14px;
   line-height: 1.7;
   -webkit-font-smoothing: antialiased;
+}
+
+/* 长标题、网址和连续英文不能撑开工作台或阅读栏。 */
+.main-wrap {
+  overflow-wrap: anywhere;
 }
 
 ::selection {
@@ -148,6 +157,9 @@ body {
     background: #fff;
     font-size: 12px;
   }
+  html {
+    scrollbar-gutter: auto;
+  }
   .no-print,
   #toast-root {
     display: none !important;
@@ -175,5 +187,30 @@ body {
   }
   .entry {
     break-inside: avoid;
+  }
+  .report-layout {
+    display: block !important;
+    margin-top: 0 !important;
+  }
+  .report-column {
+    display: block !important;
+  }
+  .report-column > * + * {
+    margin-top: 16px;
+  }
+  .report-panel {
+    border: 0 !important;
+    border-radius: 0 !important;
+    box-shadow: none !important;
+  }
+  .report-panel > [data-slot="card-header"] {
+    border: 0 !important;
+    padding: 0 0 8px !important;
+  }
+  .report-panel > [data-slot="card-content"] {
+    padding: 0 !important;
+  }
+  .report-panel .entry {
+    padding: 16px 0 !important;
   }
 }

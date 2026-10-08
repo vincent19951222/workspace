@@ -4,9 +4,11 @@ import {
   useCallback,
   useContext,
   useState,
+  useEffect, useRef,
   type ReactNode,
 } from "react"
-import type { Item } from "@/types"
+import type { Item, ContinuationDraft } from "@/types"
+import { useBoard } from "@/store"
 
 interface Modals {
   passwordOpen: boolean
@@ -20,6 +22,8 @@ interface Modals {
   closeMembers: () => void
   /* item === null 表示新增；否则编辑（含历史草稿完善） */
   itemTarget: Item | null | undefined
+  continuation: ContinuationDraft | null
+  openContinuation: (draft: ContinuationDraft) => void
   openItem: (item?: Item | null) => void
   closeItem: () => void
 }
@@ -31,6 +35,13 @@ export function ModalProvider({ children }: { children: ReactNode }) {
   const [catsOpen, setCatsOpen] = useState(false)
   const [membersOpen, setMembersOpen] = useState(false)
   const [itemTarget, setItemTarget] = useState<Item | null | undefined>(undefined)
+  const [continuation, setContinuation] = useState<ContinuationDraft | null>(null)
+  const { me } = useBoard()
+  const previousUser = useRef<number | null>(null)
+  useEffect(() => {
+    if (previousUser.current && previousUser.current !== me?.id) { setItemTarget(undefined); setContinuation(null) }
+    previousUser.current = me?.id ?? null
+  }, [me?.id])
 
   const value: Modals = {
     passwordOpen,
@@ -43,8 +54,10 @@ export function ModalProvider({ children }: { children: ReactNode }) {
     openMembers: useCallback(() => setMembersOpen(true), []),
     closeMembers: useCallback(() => setMembersOpen(false), []),
     itemTarget,
-    openItem: useCallback((item?: Item | null) => setItemTarget(item ?? null), []),
-    closeItem: useCallback(() => setItemTarget(undefined), []),
+    continuation,
+    openContinuation: useCallback((draft: ContinuationDraft) => { setContinuation(draft); setItemTarget(null) }, []),
+    openItem: useCallback((item?: Item | null) => { setContinuation(null); setItemTarget(item ?? null) }, []),
+    closeItem: useCallback(() => { setItemTarget(undefined); setContinuation(null) }, []),
   }
 
   return <Ctx.Provider value={value}>{children}</Ctx.Provider>

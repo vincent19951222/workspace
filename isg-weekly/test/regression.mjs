@@ -58,7 +58,8 @@ fs.mkdirSync(dataDir, { recursive: true });
 const cfgPath = path.join(tmpDir, 'config.json');
 fs.writeFileSync(cfgPath, JSON.stringify({
   port: PORT, host: '127.0.0.1', dataDir,
-  sessionDays: 30, weekAnchorDow: 1, initialPassword: INITIAL_PWD,
+  sessionDays: 30, weekAnchorDow: 1, initialPassword: INITIAL_PWD, includeDemoData: true,
+  maintainers: ['文品'],
   minPasswordLength: 4, backupKeep: 3, backupHour: 3,
   loginMaxFails: 10, loginBlockMinutes: 15
 }));
@@ -95,9 +96,9 @@ try {
   t('A2 bootstrap：4 成员 7 类目', boot.users.length === 4 && boot.cats.length === 7);
   t('A3 种子周标签已带年份', boot.weeks.every(w => /^\d{4}\.\d{1,2}\.\d{1,2}$/.test(w.label)), JSON.stringify(boot.weeks.map(w => w.label)));
   t('A4 当前北京时间周一锚点已存在', boot.weeks.some(w => w.date_anchor === currentAnchor()));
-  const weekCur = boot.weeks.find(w => w.label === '2026.9.28');
+  const weekCur = boot.weeks.find(w => w.date_anchor === currentAnchor());
   const weekOld = boot.weeks.find(w => w.label === '2026.8.25');
-  t('A5 两个种子周可按新标签找到', !!weekCur && !!weekOld);
+  t('A5 当前业务周及历史种子周均存在', !!weekCur && !!weekOld);
 
   /* --- must_change 拦截 + 改密 --- */
   r = await post('/api/items', { weekId: weekCur.id, cat_id: 3, title: 'x', done: 'y' }, cookieLiu);
@@ -279,6 +280,12 @@ try {
   const sc = board.stats.statusCounts;
   t('A64 状态合计 = 事项总数', sc['进行中'] + sc['已完成'] + sc['停滞'] === board.stats.itemCount);
 
+  t('维护者权限由服务端返回', (await get('/api/bootstrap', cookieWen)).b.me.canManageMembers === true && (await get('/api/bootstrap', cookieLiu)).b.me.canManageMembers === false);
+  r = await post('/api/users', { name: '越权新增', password: 'test-1234' }, cookieLiu);
+  t('普通成员不能直接调用新增成员接口', r.s === 403);
+  r = await post(`/api/users/${boot.users.find(user => user.name === '文品').id}/reset-password`, { password: 'hijacked-1234' }, cookieLiu);
+  t('普通成员不能直接调用重置密码接口', r.s === 403);
+  t('越权操作未新增成员或更改他人密码', (await get('/api/bootstrap', cookieLiu)).b.users.length === 4 && (await post('/api/login', { name: '文品', password: 'wen-1234' })).s === 200);
   r = await post('/api/users', { name: '测试成员', password: 'test-1234' }, cookieWen);
   board = (await get(`/api/weeks/${weekCur.id}/board`, cookieLiu)).b;
   t('A64b 添加成员后看板返回更新后的总人数与成员入口',
@@ -291,6 +298,15 @@ try {
   t('A65b 导出含旧字段（seq/ai_agent）', exBody.includes('"seq"') && exBody.includes('"ai_agent"'));
   t('A65c 导出含全部记录（含由草稿完善的事项）', exBody.includes('草稿补全'));
 
+  const managed = board.members.find(m => m.name === '测试成员');
+  const managedLogin = await post('/api/login', { name: '测试成员', password: 'test-1234' });
+  const managedCookie = managedLogin.h.get('set-cookie').split(';')[0];
+  r = await post(`/api/users/${managed.id}/reset-password`, { password: 'reset-5678' }, cookieWen);
+  t('维护者可重置密码且撤销原会话', r.s === 200 && (await get('/api/bootstrap', managedCookie)).s === 401);
+  t('重置后旧密码不能登录', (await post('/api/login', { name: '测试成员', password: 'test-1234' })).s === 401);
+  const resetLogin = await post('/api/login', { name: '测试成员', password: 'reset-5678' });
+  t('重置后新密码可登录且必须改密', resetLogin.s === 200 && resetLogin.b.user.mustChange === true && resetLogin.b.user.canManageMembers === false);
+
   /* --- 登出 --- */
   await j('/api/logout', { method: 'POST' }, cookieLiu);
   r = await get('/api/bootstrap', cookieLiu);
@@ -298,7 +314,7 @@ try {
 
   /* --- 空白建周 / 跨年标签（直连 weeks.js 单元口径） --- */
   {
-    const raw = new DatabaseSync(path.join(dataDir, 'isg.db'));
+    const raw = openDb(path.join(tmpDir, 'week-unit'));
     const nextMonday = mondayAnchor(2026, 10, 5);
     const id = createWeek(raw, nextMonday);
     const w = raw.prepare('SELECT * FROM weeks WHERE id=?').get(id);

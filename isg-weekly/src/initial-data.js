@@ -2,16 +2,7 @@
 /* 初始数据：转录自静态页 design/信息系统组工作小结看板-9.1(1).html（8.25 周 · 刘志鹏） */
 
 module.exports = {
-  members: ['李晓风', '文品', '刘志鹏', '陈珈佑'],
-  categories: [
-    { name: '质量&需求管理', color: '#BE3455' },
-    { name: '新产品扩展', color: '#C2610C' },
-    { name: '技术支持', color: '#A16207' },
-    { name: '能力认证体系', color: '#4D7C0F' },
-    { name: 'DFS', color: '#0F766E' },
-    { name: 'AI', color: '#1D4ED8' },
-    { name: '个人能力提升', color: '#6D28D9' }
-  ],
+  ...require('./bootstrap-data'),
   focus: {
     '刘志鹏': '下半年工作重点方向：①急诊项目学习为主②香港项目带教支持、③ICU质量和需求管理④国内薄弱ICU技术支持、⑤月度学科技术交流会、⑥英语补齐'
   },

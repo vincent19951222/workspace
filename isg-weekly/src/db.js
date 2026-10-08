@@ -4,7 +4,7 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const { DatabaseSync } = require('node:sqlite');
-const { ensureSchema } = require('./schema-upgrade');
+const { ensureSchema, ensureTaskSchema } = require('./schema-upgrade');
 
 /*
  * 一期后的表结构。旧库须先经 migrate-phase1.mjs 备份并迁移；
@@ -101,6 +101,7 @@ function openDb(dataDir) {
     db.exec('PRAGMA foreign_keys=ON;');
     db.exec(SCHEMA);
     ensureSchema(db);
+    ensureTaskSchema(db);
     if (!hasSchema) {
       db.prepare("INSERT INTO meta(key, value) VALUES('phase1_migration_v1', ?)").run(new Date().toISOString());
     }

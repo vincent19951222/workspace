@@ -1,11 +1,13 @@
 {
   "name": "isg-weekly",
-  "version": "1.0.0",
+  "version": "0.1.0",
   "description": "信息系统组周报看板服务（零依赖：Node + node:sqlite）",
   "private": true,
   "scripts": {
     "start": "node server.js",
-    "test": "node test/regression.mjs",
+    "init": "node scripts/init-db.cjs",
+    "test": "node test/init.mjs && node test/regression.mjs && node test/v010.mjs",
+    "typecheck:web": "npm --prefix web run typecheck",
     "migrate": "node scripts/migrate-phase1.mjs",
     "dev:web": "npm --prefix web run dev",
     "build:web": "npm --prefix web run build"

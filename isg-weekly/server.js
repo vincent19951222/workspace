@@ -35,7 +35,7 @@ const server = http.createServer(async (req, res) => {
 
   try {
     if (url.pathname === '/api/health') {
-      sendJson(res, 200, { ok: true, time: new Date().toISOString() });
+      sendJson(res, 200, { ok: true, version: require('./package.json').version, time: new Date().toISOString() });
       return;
     }
     if (url.pathname.startsWith('/api/')) {
@@ -52,7 +52,7 @@ const server = http.createServer(async (req, res) => {
     const status = err.statusCode || 500;
     if (status >= 500) console.error(`[${req.method} ${url.pathname}]`, err);
     if (!res.headersSent) {
-      sendJson(res, status, { error: err.message || '服务器内部错误', code: err.code });
+      sendJson(res, status, { error: err.message || '服务器内部错误', code: err.code, existing_item_id: err.existing_item_id });
     } else {
       res.end();
     }

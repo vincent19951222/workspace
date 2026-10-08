@@ -1,5 +1,5 @@
 /*
- * 成员管理（互信模式）：加人 / 重置密码，与一期 openMembersModal 行为一致
+ * 成员管理：仅维护者可加人 / 重置密码
  */
 import { useEffect, useState } from "react"
 import {
@@ -47,10 +47,11 @@ export function MembersModal({ open, onOpenChange }: { open: boolean; onOpenChan
 
   return (
     <>
-      <Dialog open={open} onOpenChange={onOpenChange}>
+      <Dialog open={open && !!me?.canManageMembers} onOpenChange={onOpenChange}>
         <DialogContent className="sm:max-w-sm">
           <DialogHeader>
             <DialogTitle>成员管理</DialogTitle>
+            <DialogDescription>由维护者新增成员或协助重置密码。</DialogDescription>
           </DialogHeader>
           <div className="max-h-64 overflow-y-auto">
             {users.map((u) => (
@@ -89,12 +90,12 @@ export function MembersModal({ open, onOpenChange }: { open: boolean; onOpenChan
             </Button>
           </div>
           <p className="text-xs leading-relaxed text-zinc-500">
-            互信模式：任一成员都可以添加成员、重置他人密码。重置后对方首次登录需重新设置密码。请把新密码通过可靠渠道告知对方。
+            重置后对方需重新登录并修改初始密码。请把新密码通过可靠渠道告知对方。
           </p>
         </DialogContent>
       </Dialog>
 
-      <ResetPasswordDialog user={resetTarget} onClose={() => setResetTarget(null)} />
+      <ResetPasswordDialog user={me?.canManageMembers ? resetTarget : null} onClose={() => setResetTarget(null)} />
     </>
   )
 }
