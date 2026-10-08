@@ -1,8 +1,8 @@
-# 信息系统组 · 周报看板（isg-weekly）0.2.0
+# 信息系统组 · 周报看板（isg-weekly）0.1.1
 
 小组成员填写和随时更新自己的周报，同服务器的登录成员刷新后即可阅读最新内容与看板。支持跨周续写和历史补录，继续使用 SQLite 与 React 前端。产品范围见 [ROADMAP.md](ROADMAP.md)。
 
-## 0.2.0 更新（2026-10-08）
+## 0.1.1 更新（2026-10-08）
 
 - 使用迈瑞官方图标，顶部名称简化为单行“信息系统组”；登录页与离线 HTML 周报同步图标。
 - 事项的本周进展、卡点风险和下周计划统一使用中性容器，风险仅强调标题；填写、阅读及导出样式一致。
@@ -201,7 +201,7 @@ isg-weekly/
 
 ## 部署
 
-见 [deploy/DEPLOY.md](deploy/DEPLOY.md)。首次按 Git 标签发布并配置 HTTPS；之后在 VPS 执行 `node ~/apps/isg-weekly/current/deploy/release.cjs v0.2.0` 即可升级。发布工具先构建、测试及副本启动检查，再保存最新数据库快照、执行结构升级并重启；线上数据与配置存放在独立的 `shared/` 目录。
+见 [deploy/DEPLOY.md](deploy/DEPLOY.md)。首次按 Git 标签发布并配置 HTTPS；之后在 VPS 执行 `node ~/apps/isg-weekly/current/deploy/release.cjs v0.1.1` 即可升级。发布工具先构建、测试及副本启动检查，再保存最新数据库快照、执行结构升级并重启；线上数据与配置存放在独立的 `shared/` 目录。
 
 ## 安全说明
 
