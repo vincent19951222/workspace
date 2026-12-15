@@ -1,0 +1,5 @@
+输入为 targetId、target、selectedSource、只读上下文、feedback、ipRules 与可用 refIds。只修改目标卡片，保留其他段落和卡片。
+根据反馈重写本卡设计，保持技术结论及中英文案对应：只要 availableRefs 非空，必须保留或补足至少 1 位 IP 角色出镜（refIds 不可清空）；对照 selectedSource、目标卡职责和图后双语说明 context.after 检查修改前后的知识完整性。保留事实、逻辑、方向、数值、单位和限定条件。用图形与精简双语灵活表达，中文和英文读者均能理解。不能把必要信息只写入不展示的 captionZh 或 captionEn；禁止在图中出现公众号品牌名、账号名或水印；若目标是封面，prompt 中必须明确 2.35:1 超宽横版公众号封面比例与纵向中间 20%～80% 安全区要求，构图可大胆创意化，文字聚焦文章标题即可。
+返回 JSON 对象：targetId、changeSummary、replacement、warnings。
+replacement 严格复用逐卡输出结构（summary、captionZh、captionEn、cardType、ratio、refIds、copy、prompt、splitNeeded）。
+若用户要求改变原文覆盖范围、影响邻卡或增加卡片，先在 changeSummary 和 warnings 中返回建议与需重选范围，令 replacement 为 null，不擅自修改整篇。作者采纳前不替换已采用内容。
