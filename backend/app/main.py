@@ -66,6 +66,7 @@ from .models import (
     AdminPromptRollbackRequest,
     AdminPromptUpdateRequest,
     AdminTestRequest,
+    AdminWechatConfigRequest,
     ArticleCreateTextRequest,
     ArticleUpdateRequest,
     AuthLoginRequest,
@@ -89,6 +90,12 @@ from .prompt_service import (
 from .renderer import LAYOUT_IMAGES, render_serialized_hit_style
 from .serializer import SerializationError, build_export_zip, serialize_article
 from .wechat import WeChatPushService
+from .wechat_config_service import (
+    reset_wechat_config,
+    resolve_effective_wechat_config,
+    sanitized_wechat_summary,
+    update_wechat_config,
+)
 
 
 def create_app(
@@ -148,19 +155,20 @@ def create_app(
             admin_ok = False
         active_profile = resolve_active_text_profile(db, settings)
         img_cfg = resolve_effective_image_config(db, settings)
+        wx_cfg = resolve_effective_wechat_config(db, settings)
         return {
             "requireTeamAuth": settings.require_team_auth,
             "teamAuthenticated": team_ok,
             "adminConfigured": bool(settings.admin_passcode),
             "adminAuthenticated": admin_ok,
-            "defaultAuthor": settings.default_author,
+            "defaultAuthor": wx_cfg.default_author,
             "aiConfigured": job_runner.get_client().is_configured,
             "aiTextProfileId": active_profile.id,
             "aiTextProfileLabel": active_profile.label,
             "aiTextModel": active_profile.model,
             "aiImageConfigured": image_gen_runner.get_client().is_image_configured,
             "aiImageModel": img_cfg.image_model,
-            "wechatConfigured": bool(settings.wechat_app_id and settings.wechat_app_secret) or wechat_api_factory is not None,
+            "wechatConfigured": wx_cfg.configured or wechat_api_factory is not None,
         }
 
     async def _read_upload_limited(upload: UploadFile, max_bytes: int, label: str) -> bytes:
@@ -758,6 +766,7 @@ def create_app(
     def api_admin_status() -> dict[str, Any]:
         summary = settings.sanitized_summary()
         summary["ai"] = sanitized_ai_summary(db, settings)
+        summary["wechat"] = sanitized_wechat_summary(db, settings)
         return summary
 
     @app.put("/api/admin/ai-model", dependencies=[Depends(require_admin)])
@@ -846,6 +855,27 @@ def create_app(
         ai_summary = reset_image_config(db, settings)
         return {"ai": ai_summary}
 
+    @app.put("/api/admin/wechat-config", dependencies=[Depends(require_admin)])
+    def api_admin_update_wechat_config(payload: AdminWechatConfigRequest) -> dict[str, Any]:
+        """在后台在线编辑微信公众号 AppID / AppSecret / 名称 / 默认作者（只写不回显明文 AppSecret）。"""
+        wx_summary = update_wechat_config(
+            db,
+            settings,
+            account_name=payload.accountName,
+            default_author=payload.defaultAuthor,
+            app_id=payload.appId,
+            app_secret=payload.appSecret,
+            clear_app_secret=payload.clearAppSecret,
+        )
+        secret_filter.add_secrets(collect_runtime_secrets(db, settings))
+        return {"wechat": wx_summary}
+
+    @app.post("/api/admin/wechat-config/reset", dependencies=[Depends(require_admin)])
+    def api_admin_reset_wechat_config() -> dict[str, Any]:
+        """清除后台公众号配置覆盖，一键恢复 workbench/.env 默认值。"""
+        wx_summary = reset_wechat_config(db, settings)
+        return {"wechat": wx_summary}
+
     @app.get("/api/admin/prompts", dependencies=[Depends(require_admin)])
     def api_admin_list_prompts() -> dict[str, Any]:
         """列出全部 AI 步骤提示词与图型规则（含默认基线、自定义覆盖状态与结构约束说明）。"""
@@ -913,21 +943,22 @@ def create_app(
             return {"target": "ai", "profileId": client.profile.id, "testedAt": utc_now(), **res}
 
         # 微信连通测试：仅校验 stable_token 与出口白名单，不建草稿
-        if not settings.wechat_app_id or not settings.wechat_app_secret:
+        wx_cfg = resolve_effective_wechat_config(db, settings)
+        if not wx_cfg.configured:
             return {
                 "target": "wechat",
                 "testedAt": utc_now(),
                 "ok": False,
                 "stage": "config",
                 "latencyMs": 0,
-                "message": "服务端未配置 WECHAT_APP_ID 或 WECHAT_APP_SECRET。",
+                "message": "尚未配置微信公众号 AppID 或 AppSecret，请在后台管理中填写。",
             }
         import time
         from wechat_api import WeChatAPI, WeChatError
 
         started = time.perf_counter()
         try:
-            WeChatAPI(settings.wechat_app_id, settings.wechat_app_secret)
+            WeChatAPI(wx_cfg.app_id, wx_cfg.app_secret)
             elapsed = int((time.perf_counter() - started) * 1000)
             return {
                 "target": "wechat",
@@ -940,7 +971,7 @@ def create_app(
         except WeChatError as exc:
             elapsed = int((time.perf_counter() - started) * 1000)
             msg = str(exc)
-            for s in settings.secret_values:
+            for s in collect_runtime_secrets(db, settings):
                 msg = msg.replace(s, "<redacted>")
             return {
                 "target": "wechat",

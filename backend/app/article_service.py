@@ -17,6 +17,7 @@ from .db import Database, utc_now
 from .image_gen_service import format_generation_record
 from .importers.parser import ImportResult, make_bilingual_pair
 from .serializer.document import inline_nodes_to_plain
+from .wechat_config_service import resolve_effective_wechat_config
 
 
 def _slugify(title: str) -> str:
@@ -423,7 +424,7 @@ def create_article_from_import(
     cover_card_id = f"card_{uuid.uuid4().hex[:10]}"
     slug = _slugify(imp.title)
     now = utc_now()
-    final_author = (author or "").strip() or settings.default_author
+    final_author = (author or "").strip() or resolve_effective_wechat_config(db, settings).default_author
     doc_copy = json.loads(json.dumps(imp.document, ensure_ascii=False))
 
     with db.transaction() as conn:

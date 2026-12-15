@@ -20,11 +20,13 @@ from typing import Any, Callable
 
 from fastapi import HTTPException, status
 
+from ..ai_config_service import collect_runtime_secrets
 from ..article_service import load_article_bundle, save_recovery_snapshot
 from ..config import MEDIA_ROOT, PUBLISH_VENDOR_ROOT, Settings
 from ..db import Database, utc_now
 from ..renderer import LAYOUT_IMAGES, render_serialized_hit_style
 from ..serializer import SerializationError, serialize_article
+from ..wechat_config_service import resolve_effective_wechat_config
 
 if str(PUBLISH_VENDOR_ROOT) not in sys.path:
     sys.path.insert(0, str(PUBLISH_VENDOR_ROOT))
@@ -68,16 +70,17 @@ class WeChatPushService:
     def _connect_wechat(self) -> WeChatAPI:
         if self._api_factory is not None:
             return self._api_factory()
-        if not self.settings.wechat_app_id or not self.settings.wechat_app_secret:
+        wx_cfg = resolve_effective_wechat_config(self.db, self.settings)
+        if not wx_cfg.configured:
             raise HTTPException(
                 status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-                detail={"code": "WECHAT_NOT_CONFIGURED", "message": "服务端尚未配置 WECHAT_APP_ID 或 WECHAT_APP_SECRET。"},
+                detail={"code": "WECHAT_NOT_CONFIGURED", "message": "尚未配置微信公众号 AppID 或 AppSecret，请在后台管理中填写。"},
             )
-        return WeChatAPI(self.settings.wechat_app_id, self.settings.wechat_app_secret)
+        return WeChatAPI(wx_cfg.app_id, wx_cfg.app_secret)
 
     def _redact(self, text: str) -> str:
         out = text
-        for s in self.settings.secret_values:
+        for s in collect_runtime_secrets(self.db, self.settings):
             out = out.replace(s, "<redacted>")
         return out
 

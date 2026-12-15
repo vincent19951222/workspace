@@ -263,9 +263,20 @@ export interface AdminAiStatusSummary {
   image?: AiImageStatusSummary;
 }
 
+export interface AdminWechatStatusSummary {
+  accountName: string;
+  defaultAuthor: string;
+  appId?: string;
+  appSecretMasked?: string;
+  hasAppSecret?: boolean;
+  configured: boolean;
+  hasOverride?: boolean;
+  hasCustomAppSecret?: boolean;
+}
+
 export interface AdminStatusResponse {
   ai: AdminAiStatusSummary;
-  wechat: { accountName: string; defaultAuthor: string; configured: boolean };
+  wechat: AdminWechatStatusSummary;
   ipAssets: { id: string; label: string; filename: string; ready: boolean; sizeBytes: number }[];
   auth: { teamAuthEnabled: boolean; adminAuthEnabled: boolean };
 }

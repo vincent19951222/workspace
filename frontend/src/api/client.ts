@@ -250,6 +250,21 @@ export const api = {
     request<{ ai: AdminAiStatusSummary }>("/api/admin/ai-image-config/reset", {
       method: "POST",
     }),
+  adminUpdateWechatConfig: (body: {
+    accountName?: string;
+    defaultAuthor?: string;
+    appId?: string;
+    appSecret?: string;
+    clearAppSecret?: boolean;
+  }) =>
+    request<{ wechat: AdminStatusResponse["wechat"] }>("/api/admin/wechat-config", {
+      method: "PUT",
+      body: JSON.stringify(body),
+    }),
+  adminResetWechatConfig: () =>
+    request<{ wechat: AdminStatusResponse["wechat"] }>("/api/admin/wechat-config/reset", {
+      method: "POST",
+    }),
   adminTest: (target: "ai" | "wechat", profileId?: string) =>
     request<AdminTestResponse>("/api/admin/test", {
       method: "POST",

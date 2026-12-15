@@ -97,6 +97,15 @@ const imageDraft = ref<ImageEditDraft>({
   timeoutSeconds: 180,
 });
 
+const editingWechatConfig = ref(false);
+const savingWechatConfig = ref(false);
+const wechatDraft = ref({
+  accountName: "",
+  defaultAuthor: "",
+  appId: "",
+  appSecret: "",
+});
+
 const testingWx = ref(false);
 const profileTests = ref<Record<string, AdminTestResponse>>({});
 const wxTest = ref<AdminTestResponse | null>(null);
@@ -548,6 +557,67 @@ async function runWechatTest() {
     ui.showToast(e instanceof ApiError ? e.message : "微信连接测试失败");
   } finally {
     testingWx.value = false;
+  }
+}
+
+function openWechatConfigEditor() {
+  if (editingWechatConfig.value) {
+    editingWechatConfig.value = false;
+    return;
+  }
+  const wx = statusData.value?.wechat;
+  wechatDraft.value = {
+    accountName: wx?.accountName || "HIT 扫地僧",
+    defaultAuthor: wx?.defaultAuthor || "HIT 扫地僧",
+    appId: wx?.appId || "",
+    appSecret: "",
+  };
+  editingWechatConfig.value = true;
+}
+
+async function saveWechatConfig() {
+  if (savingWechatConfig.value) return;
+  savingWechatConfig.value = true;
+  try {
+    const d = wechatDraft.value;
+    const res = await api.adminUpdateWechatConfig({
+      accountName: d.accountName.trim(),
+      defaultAuthor: d.defaultAuthor.trim(),
+      appId: d.appId.trim(),
+      appSecret: d.appSecret.trim() || undefined,
+    });
+    if (statusData.value) {
+      statusData.value = { ...statusData.value, wechat: res.wechat };
+    }
+    editingWechatConfig.value = false;
+    wechatDraft.value.appSecret = "";
+    wxTest.value = null;
+    await ui.refreshAuth();
+    ui.showToast("公众号配置已保存并立即生效，建议点一次「测试微信连接」核对");
+  } catch (e) {
+    ui.showToast(e instanceof ApiError ? e.message : "保存公众号配置失败");
+  } finally {
+    savingWechatConfig.value = false;
+  }
+}
+
+async function resetWechatConfig() {
+  if (savingWechatConfig.value) return;
+  savingWechatConfig.value = true;
+  try {
+    const res = await api.adminResetWechatConfig();
+    if (statusData.value) {
+      statusData.value = { ...statusData.value, wechat: res.wechat };
+    }
+    editingWechatConfig.value = false;
+    wechatDraft.value.appSecret = "";
+    wxTest.value = null;
+    await ui.refreshAuth();
+    ui.showToast("公众号配置已恢复 .env 默认值");
+  } catch (e) {
+    ui.showToast(e instanceof ApiError ? e.message : "恢复默认配置失败");
+  } finally {
+    savingWechatConfig.value = false;
   }
 }
 
@@ -1104,6 +1174,7 @@ onMounted(loadAdminData);
                 <div class="row" style="margin-bottom: 10px">
                   <AppIcon name="wx" />
                   <strong style="font-size: 15px">微信公众号</strong>
+                  <span v-if="statusData.wechat.hasOverride" class="model-tag">后台配置</span>
                   <i class="spacer" />
                   <em class="status-badge" :class="{ warn: !statusData.wechat.configured || (wxTest && !wxTest.ok) }">
                     {{ wxTest ? (wxTest.ok ? "连接正常" : "连接异常") : statusData.wechat.configured ? "已配置" : "待配置" }}
@@ -1111,7 +1182,15 @@ onMounted(loadAdminData);
                 </div>
                 <div style="font-size: 13px; color: var(--ink-2); margin-bottom: 10px">
                   <div>公众号：{{ statusData.wechat.accountName }}</div>
-                  <div>默认署名：{{ statusData.wechat.defaultAuthor }}</div>
+                  <div>默认作者：{{ statusData.wechat.defaultAuthor }}</div>
+                  <div>
+                    AppID：<code>{{ statusData.wechat.appId || "未配置" }}</code>
+                  </div>
+                  <div>
+                    AppSecret：
+                    <code v-if="statusData.wechat.appSecretMasked">{{ statusData.wechat.appSecretMasked }}</code>
+                    <span v-else style="color: var(--muted)">未配置</span>
+                  </div>
                   <div>最近测试：{{ fmtTime(wxTest?.testedAt) }}</div>
                 </div>
                 <p
@@ -1121,7 +1200,75 @@ onMounted(loadAdminData);
                 >
                   {{ wxTest.message }}
                 </p>
-                <div class="row">
+
+                <form v-if="editingWechatConfig" class="model-edit-form" @submit.prevent="saveWechatConfig">
+                  <label class="model-form-field">
+                    <span>公众号 AppID</span>
+                    <input
+                      v-model="wechatDraft.appId"
+                      type="text"
+                      autocomplete="off"
+                      class="model-form-input"
+                      placeholder="wx1234567890abcdef"
+                    />
+                  </label>
+                  <label class="model-form-field">
+                    <span>公众号 AppSecret（留空保持当前密钥不变）</span>
+                    <input
+                      v-model="wechatDraft.appSecret"
+                      type="password"
+                      autocomplete="off"
+                      class="model-form-input"
+                      :placeholder="
+                        statusData.wechat.appSecretMasked
+                          ? `当前已保存 ${statusData.wechat.appSecretMasked}（留空保持不变）`
+                          : '粘贴公众号开发者密码 AppSecret'
+                      "
+                    />
+                  </label>
+                  <div class="model-form-row">
+                    <label class="model-form-field">
+                      <span>公众号名称（展示备注）</span>
+                      <input
+                        v-model="wechatDraft.accountName"
+                        type="text"
+                        class="model-form-input"
+                        placeholder="HIT 扫地僧"
+                      />
+                    </label>
+                    <label class="model-form-field">
+                      <span>新建稿件默认作者</span>
+                      <input
+                        v-model="wechatDraft.defaultAuthor"
+                        type="text"
+                        class="model-form-input"
+                        placeholder="HIT 扫地僧"
+                      />
+                    </label>
+                  </div>
+                  <div class="row" style="margin-top: 2px; flex-wrap: wrap">
+                    <button type="submit" class="primary" :disabled="savingWechatConfig">
+                      {{ savingWechatConfig ? "保存中..." : "保存公众号配置" }}
+                    </button>
+                    <button type="button" class="ghost" @click="openWechatConfigEditor">取消</button>
+                    <i class="spacer" />
+                    <button
+                      v-if="statusData.wechat.hasOverride"
+                      type="button"
+                      class="outline"
+                      :disabled="savingWechatConfig"
+                      @click="resetWechatConfig"
+                    >
+                      恢复默认
+                    </button>
+                  </div>
+                </form>
+
+                <div v-else class="row" style="flex-wrap: wrap; gap: 8px">
+                  <button type="button" class="outline" @click="openWechatConfigEditor">
+                    <AppIcon name="edit" />
+                    <span>编辑公众号配置</span>
+                  </button>
                   <button type="button" class="outline" :disabled="testingWx" @click="runWechatTest">
                     {{ testingWx ? "测试中..." : "测试微信连接" }}
                   </button>

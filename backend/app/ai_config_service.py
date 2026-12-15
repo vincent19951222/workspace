@@ -230,7 +230,7 @@ def resolve_effective_image_config(db: Database, settings: Settings) -> ImageMod
 
 
 def collect_runtime_secrets(db: Database, settings: Settings) -> tuple[str, ...]:
-    """收集所有环境变量与 SQLite 覆盖层/自定义渠道中的密钥，供日志和错误脱敏使用。"""
+    """收集所有环境变量与 SQLite 覆盖层/自定义渠道/微信配置中的密钥，供日志和错误脱敏使用。"""
     runtime = _load_runtime_ai_settings(db)
     collected = list(settings.secret_values)
     for k, raw in runtime.items():
@@ -244,6 +244,18 @@ def collect_runtime_secrets(db: Database, settings: Settings) -> tuple[str, ...]
                 secret = str(item.get("api_key") or "").strip()
                 if secret and len(secret) >= 4:
                     collected.append(secret)
+    conn = db.connect()
+    try:
+        wx_row = conn.execute(
+            "SELECT value FROM app_settings WHERE key = 'wechat.config_override'"
+        ).fetchone()
+    finally:
+        conn.close()
+    if wx_row and wx_row["value"]:
+        wx_ov = _parse_json_dict(str(wx_row["value"]))
+        wx_secret = str(wx_ov.get("app_secret") or "").strip()
+        if wx_secret and len(wx_secret) >= 4:
+            collected.append(wx_secret)
     return tuple(dict.fromkeys(collected))
 
 

@@ -136,6 +136,14 @@ class AdminAiImageConfigRequest(BaseModel):
     timeoutSeconds: float | None = Field(default=None, ge=10, le=600)
 
 
+class AdminWechatConfigRequest(BaseModel):
+    accountName: str | None = Field(default=None, max_length=64)
+    defaultAuthor: str | None = Field(default=None, max_length=64)
+    appId: str | None = Field(default=None, max_length=128)
+    appSecret: str | None = Field(default=None, max_length=256)
+    clearAppSecret: bool = False
+
+
 class AdminPromptUpdateRequest(BaseModel):
     content: str = Field(min_length=1, max_length=20000)
     note: str = Field(default="", max_length=200)

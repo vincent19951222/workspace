@@ -28,8 +28,8 @@ onMounted(() => {
   <div v-if="ui.auth.requireTeamAuth && !ui.auth.teamAuthenticated" class="dot-canvas" style="display: flex; align-items: center; justify-content: center; min-height: 100vh; padding: 24px">
     <div class="diag-card" style="width: 380px; max-width: 100%">
       <div class="row" style="margin-bottom: 12px">
-        <img class="logo-mark" src="/assets/logo-ip-128.png" width="28" height="28" alt="瑞见 HIT" />
-        <strong style="font-size: 16px">瑞见 HIT · 团队访问入口</strong>
+        <img class="logo-mark" src="/assets/logo-ip-128.png" width="28" height="28" alt="HIT 扫地僧" />
+        <strong style="font-size: 16px">Hello，HIT扫地僧你来了。</strong>
       </div>
       <p style="margin: 0 0 12px; font-size: 13px; color: var(--muted)">
         请输入团队共享口令进入图文工作台。
