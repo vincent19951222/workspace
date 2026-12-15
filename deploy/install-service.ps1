@@ -2,10 +2,10 @@
 .SYNOPSIS
   使用 NSSM 将「瑞见 HIT 图文工作台」一键注册为 Windows 开机自启服务（需以管理员身份运行）。
 .DESCRIPTION
-  默认监听 0.0.0.0:8081。自动查找 deploy\nssm.exe 或 PATH 中的 nssm.exe，自动初始化 .env、.venv 并放行防火墙端口。
+  默认监听 0.0.0.0:9000。自动查找 deploy\nssm.exe 或 PATH 中的 nssm.exe，自动初始化 .env、.venv 并放行防火墙端口。
 .EXAMPLE
   .\deploy\install-service.ps1
-  .\deploy\install-service.ps1 -NssmPath C:\tools\nssm\win64\nssm.exe -BindHost 0.0.0.0 -Port 8081
+  .\deploy\install-service.ps1 -NssmPath C:\tools\nssm\win64\nssm.exe -BindHost 0.0.0.0 -Port 9000
   .\deploy\install-service.ps1 -Uninstall
 #>
 [CmdletBinding()]
@@ -13,7 +13,7 @@ param(
     [string]$ServiceName = "HITWorkbench",
     [string]$NssmPath = "",
     [string]$BindHost = "0.0.0.0",
-    [int]$Port = 8081,
+    [int]$Port = 9000,
     [switch]$Uninstall
 )
 

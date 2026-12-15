@@ -1,6 +1,6 @@
 ﻿<#
 .SYNOPSIS
-  一键初始化并启动「瑞见 HIT 图文工作台」（Windows Server 默认监听 0.0.0.0:8081）。
+  一键初始化并启动「瑞见 HIT 图文工作台」（Windows Server 默认监听 0.0.0.0:9000）。
 .DESCRIPTION
   自动完成：
   1. 检查 Python 3.11+ 环境
@@ -12,7 +12,7 @@
 [CmdletBinding()]
 param(
     [string]$BindHost = "0.0.0.0",
-    [int]$Port = 8081,
+    [int]$Port = 9000,
     [string]$PythonExe = "python",
     [switch]$Setup
 )
@@ -165,7 +165,7 @@ try {
 } catch {}
 
 Write-Host ""
-Write-Host "服务即将启动（关闭此窗口即停止服务；长期后台运行请右键管理员运行 INSTALL-SERVICE-8081.bat）：" -ForegroundColor Green
+Write-Host "服务即将启动（关闭此窗口即停止服务；长期后台运行请右键管理员运行 INSTALL-SERVICE-9000.bat）：" -ForegroundColor Green
 Write-Host "  本机访问：http://127.0.0.1:$Port" -ForegroundColor Green
 foreach ($ip in $ips) {
     Write-Host "  局域网/服务器访问：http://$($ip):$Port" -ForegroundColor Green
