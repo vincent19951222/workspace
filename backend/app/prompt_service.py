@@ -72,7 +72,7 @@ PROMPT_SPECS: tuple[PromptSpec, ...] = (
         input_contract=(
             {"name": "chunkId", "desc": "当前分批章节编号"},
             {"name": "isFirstChunk", "desc": "是否为首批（仅首批生成文章总标题建议）"},
-            {"name": "blocks", "desc": "当前批次块列表，每项含 id、kind、zh、en、cjk、protected"},
+            {"name": "blocks", "desc": "当前批次块列表，每项含 id、kind、zh、en、cjk、protected、maxSplits"},
             {"name": "outline", "desc": "只读全文小标题大纲"},
             {"name": "prevContext / nextContext", "desc": "只读相邻段落摘要（不得重复输出）"},
         ),
@@ -83,7 +83,7 @@ PROMPT_SPECS: tuple[PromptSpec, ...] = (
         ),
         guardrail_tips=(
             "后端强制校验：每块 sourceIds 只能含 1 个原块 ID（禁止合并不同段落），必须按原顺序覆盖全部输入 ID。",
-            "仅允许拆分 paragraph / blockquote（单段最多拆 4 段），heading 与 protected 块严禁拆分或改写。",
+            "仅允许拆分 paragraph / blockquote（单段拆分上限按原段汉字数由后端计算并通过 maxSplits 传入，区间 4～12 段），heading 与 protected 块严禁拆分或改写。",
         ),
     ),
     PromptSpec(

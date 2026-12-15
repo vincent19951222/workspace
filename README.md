@@ -49,8 +49,8 @@ npm run dev
 - `AI_TIMEOUT_SECONDS`：单次模型调用超时秒数（默认 `90`）
 - `WECHAT_APP_ID` / `WECHAT_APP_SECRET`：微信公众号凭据（仅用于连接测试、传图、创建草稿与回读，绝不群发）
 - `WORKBENCH_DEFAULT_AUTHOR`：默认署名（缺省读取 `WECHAT_DEFAULT_AUTHOR` 或 `瑞见 HIT`）
-- `WORKBENCH_TEAM_PASSCODE`：团队共享访问口令（留空时本地免登）
-- `WORKBENCH_ADMIN_PASSCODE`：独立管理员诊断页口令（未配置时禁用 `/api/admin/*`）
+- `WORKBENCH_TEAM_PASSCODE`：内部统一访问口令（输入一次即可访问工作台与后台管理；留空时本地免登）
+- `WORKBENCH_ADMIN_PASSCODE`：可选独立管理员口令（留空或与 `WORKBENCH_TEAM_PASSCODE` 相同时默认共用同一口令）
 
 ## HIT Style 2.0
 

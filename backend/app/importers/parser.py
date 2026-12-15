@@ -237,6 +237,106 @@ _IMAGE_LINE_RE = re.compile(r'^!\[([^\]]*)\]\(([^)\s]+)(?:\s+"([^"]*)")?\)\s*$')
 _HEADING_RE = re.compile(r"^(#{1,6})\s+(.+?)\s*$")
 _UL_RE = re.compile(r"^[-*+]\s+(.+)$")
 _OL_RE = re.compile(r"^(\d+)\.\s+(.+)$")
+_CODE_ITEM_RE = re.compile(
+    r"^(?:[A-Za-z][A-Za-z0-9._/-]{1,18}|\([0-9A-Fa-f]{4},[0-9A-Fa-f]{4}\))\s*[：:]\s*\S+"
+)
+_PARA_END_RE = re.compile(r"[。！？；…：:][”’」』）)\]]*$")
+
+
+def _looks_like_plain_title_line(text: str) -> bool:
+    s = text.strip()
+    if not (4 <= len(s) <= 64 and _has_cjk(s)):
+        return False
+    if re.search(r"[。；;]|[，,：:、.]$", s):
+        return False
+    if _INLINE_TOKEN_RE.search(s):
+        return False
+    return True
+
+
+def _is_code_item_line(text: str) -> bool:
+    s = text.strip()
+    if not s or len(s) > 48:
+        return False
+    if re.search(r"[。！？]$", s):
+        return False
+    return bool(_CODE_ITEM_RE.match(s))
+
+
+def _has_markdown_block_syntax(lines: list[str]) -> bool:
+    for idx, line in enumerate(lines):
+        s = line.strip()
+        if (
+            s.startswith("```")
+            or _HEADING_RE.match(s)
+            or _IMAGE_LINE_RE.match(s)
+            or s.startswith(">")
+            or _UL_RE.match(s)
+            or _OL_RE.match(s)
+            or re.fullmatch(r"([-*_])\1{2,}", s)
+        ):
+            return True
+        if "|" in s and idx + 1 < len(lines) and "|" in lines[idx + 1]:
+            if _parse_table_lines(lines[idx : idx + 2]) is not None:
+                return True
+    return False
+
+
+def _split_single_newline_chinese_paragraphs(lines: list[str]) -> list[str] | None:
+    """仅对无空行分段、分段特征明确的中文为主纯文本按行拆段；判断不清时返回 None 沿用原解析。"""
+    start = 0
+    end = len(lines)
+    while start < end and not lines[start].strip():
+        start += 1
+    while end > start and not lines[end - 1].strip():
+        end -= 1
+    trimmed = [lines[i].strip() for i in range(start, end)]
+    if len(trimmed) < 3 or any(not line for line in trimmed):
+        return None
+    if _has_markdown_block_syntax(trimmed):
+        return None
+    if any(_looks_like_en_companion(line) for line in trimmed):
+        return None
+
+    joined = "\n".join(trimmed)
+    cjk_total = len(re.findall(r"[\u4e00-\u9fff]", joined))
+    latin_total = len(re.findall(r"[A-Za-z]", joined))
+    if cjk_total < 60 or cjk_total < latin_total:
+        return None
+
+    body_start = 1 if _looks_like_plain_title_line(trimmed[0]) else 0
+    body_lines = trimmed[body_start:]
+    prose_lines = [line for line in body_lines if not _is_code_item_line(line)]
+    if len(prose_lines) < 2:
+        return None
+
+    # 判断分段特征：非末段的正文行应绝大多数以中文句末标点或引出冒号结尾，以区分 Markdown 软换行
+    check_lines = prose_lines[:-1]
+    ended_count = sum(1 for line in check_lines if _PARA_END_RE.search(line))
+    if ended_count / len(check_lines) < 0.8:
+        return None
+    # 同时要求最后一行也有标点或正文达到明显多段形态，避免误拆诗行/短标签列表
+    if not _PARA_END_RE.search(prose_lines[-1]) and len(prose_lines) < 3:
+        return None
+
+    paragraphs: list[str] = []
+    if body_start == 1:
+        paragraphs.append(trimmed[0])
+
+    idx = 0
+    while idx < len(body_lines):
+        if _is_code_item_line(body_lines[idx]):
+            j = idx + 1
+            while j < len(body_lines) and _is_code_item_line(body_lines[j]):
+                j += 1
+            if j - idx >= 2:
+                paragraphs.append("\n".join(body_lines[idx:j]))
+                idx = j
+                continue
+        paragraphs.append(body_lines[idx])
+        idx += 1
+
+    return paragraphs if len(paragraphs) >= 2 else None
 
 
 def _extract_plain_snippet(nodes: list[dict[str, Any]], limit: int = 120) -> str:
@@ -286,8 +386,22 @@ def parse_markdown_text(raw_text: str, *, title_override: str | None = None) -> 
     extracted_title = ""
     extracted_title_en = ""
 
+    single_nl_paras = _split_single_newline_chinese_paragraphs(lines)
+    if single_nl_paras is not None:
+        for para_text in single_nl_paras:
+            blocks.append(
+                make_bilingual_pair(
+                    parse_inline_to_tiptap(para_text),
+                    [],
+                    tag="p",
+                    en_ready=False,
+                )
+            )
+        total = 0
+    else:
+        total = len(lines)
+
     i = 0
-    total = len(lines)
     while i < total:
         line = lines[i]
         stripped = line.strip()

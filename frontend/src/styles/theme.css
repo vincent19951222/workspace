@@ -3299,6 +3299,11 @@ button.close:hover {
   font-size: 13px;
 }
 
+.ai-done-bar.is-warn {
+  border-color: var(--warn-border, #e5c07b);
+  background: var(--warn-bg, #fffbeb);
+}
+
 /* Stage 1 In-place Dot-Matrix Generative Shimmer for Untranslated English Slots */
 .is-ai-translating .tt-bilingual-pair[data-en-ready="false"] .tt-en-paragraph,
 .is-ai-translating .tt-bilingual-heading[data-en-ready="false"] .tt-en-heading {
@@ -3653,10 +3658,32 @@ button.close:hover {
 
 .agent-chunk-item {
   display: flex;
-  align-items: center;
-  gap: 8px;
+  flex-direction: column;
+  gap: 3px;
   font-size: 12.5px;
   color: var(--ink-2);
+}
+
+.agent-chunk-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.agent-chunk-error {
+  margin: 0 0 2px 22px;
+  font-size: 11.5px;
+  line-height: 1.45;
+  color: var(--err);
+  word-break: break-word;
+}
+
+.agent-stage-notice {
+  margin: 4px 0 0;
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--warn, #b45309);
+  font-weight: 500;
 }
 
 .agent-chunk-mark {

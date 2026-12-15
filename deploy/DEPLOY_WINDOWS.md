@@ -36,9 +36,8 @@ AI_BASE_URL=...
 AI_MODEL=...
 AI_API_KEY=...
 
-# 必填：团队口令与管理员口令（测试环境也建议设置，避免暴露 AI 额度）
-WORKBENCH_TEAM_PASSCODE=请设置团队口令
-WORKBENCH_ADMIN_PASSCODE=请设置管理口令
+# 必填：内部统一口令（输入一次即可访问工作台与后台管理；若需单独后台口令可另设 WORKBENCH_ADMIN_PASSCODE）
+WORKBENCH_TEAM_PASSCODE=mindray
 
 # 推荐：把数据放独立目录，以后升级代码直接覆盖程序目录，不碰数据
 WORKBENCH_DATA_DIR=D:\Data\hit-workbench

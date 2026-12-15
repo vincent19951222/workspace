@@ -363,6 +363,34 @@ def test_admin_auth_isolation_and_secret_redaction(client: TestClient) -> None:
     assert all(item["ready"] for item in data["ipAssets"])
 
 
+def test_unified_internal_passcode_unlocks_team_and_admin(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("WORKBENCH_TEAM_PASSCODE", "mindray")
+    monkeypatch.setenv("WORKBENCH_ADMIN_PASSCODE", "")
+    monkeypatch.setenv("WORKBENCH_REQUIRE_AUTH", "1")
+    settings = load_settings(data_dir_override=tmp_path / "unified-data")
+    assert settings.team_passcode == "mindray"
+    assert settings.admin_passcode == "mindray"
+    unified_client = TestClient(create_app(settings_override=settings))
+
+    # 登录前：工作台和后台均被拦截
+    assert unified_client.get("/api/articles").status_code == 401
+    assert unified_client.get("/api/admin/status").status_code == 403
+    assert unified_client.post("/api/auth/login", json={"passcode": "admin"}).status_code == 401
+
+    # 统一口令登录一次后：工作台与后台管理同时解锁，无需二次输密码
+    login = unified_client.post("/api/auth/login", json={"passcode": "mindray"})
+    assert login.status_code == 200
+    me = unified_client.get("/api/auth/me").json()
+    assert me["requireTeamAuth"] is True
+    assert me["teamAuthenticated"] is True
+    assert me["adminConfigured"] is True
+    assert me["adminAuthenticated"] is True
+    assert unified_client.get("/api/articles").status_code == 200
+    assert unified_client.get("/api/admin/status").status_code == 200
+
+
 def test_hl7_sample_dropped_pairing_and_nested_inline_code(client: TestClient) -> None:
     sample = client.get("/api/samples/hl7").json()
     art = client.post("/api/articles", json={"text": sample["text"], "filename": sample["filename"]}).json()

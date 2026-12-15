@@ -5,11 +5,15 @@ import type { JobStatusResponse } from "@/types/workbench";
 const props = defineProps<{
   job: JobStatusResponse;
   progressPercent: number;
+  pollFailed?: boolean;
+  refreshing?: boolean;
+  articleRefreshFailed?: boolean;
 }>();
 
 const emit = defineEmits<{
   leave: [];
   retry: [targetType?: "chunk" | "card", targetId?: string];
+  refresh: [];
   dismiss: [];
 }>();
 
@@ -18,7 +22,7 @@ let tickTimer: number | undefined;
 
 onMounted(() => {
   tickTimer = window.setInterval(() => {
-    if (props.job.status === "queued" || props.job.status === "running") {
+    if (!props.pollFailed && (props.job.status === "queued" || props.job.status === "running")) {
       elapsedSec.value += 1;
     }
   }, 1000);
@@ -35,6 +39,7 @@ const elapsedLabel = computed(() => {
 });
 
 const isFailed = computed(() => props.job.status === "partial_failed");
+const isWarn = computed(() => isFailed.value || Boolean(props.pollFailed));
 
 const translateState = computed<"active" | "done" | "failed">(() => {
   if (props.job.chunks.some((c) => c.status === "failed")) return "failed";
@@ -53,13 +58,20 @@ const planState = computed<"pending" | "active" | "done" | "failed">(() => {
 });
 
 const headingTitle = computed(() => {
+  if (props.pollFailed) return "暂时无法获取进度";
   if (isFailed.value) return "自动排版在部分步骤暂停";
   if (props.job.stage === "plan") return "正在规划章节与配图";
   return "AI Agent 正在自动排版";
 });
 
 const subtitleText = computed(() => {
+  if (props.pollFailed) {
+    return "连续查询任务进度失败，后台可能仍在处理，请点击「刷新状态」重新查询原任务。";
+  }
   if (props.job.errorMessage) return props.job.errorMessage;
+  if (props.job.stage === "plan" && props.job.stageNotice) {
+    return props.job.stageNotice;
+  }
   if (props.job.stage === "plan") {
     return "中英文已就绪，正在通读全文，安排双语标题、封面和正文配图，完成后即刻解锁编辑区。";
   }
@@ -70,13 +82,17 @@ function chunkStatusText(status: "pending" | "done" | "failed", index: number): 
   if (status === "done") return "已完成";
   if (status === "failed") return "处理失败";
   // Stage 1 runs sections concurrently, so pending chunks are actively in-flight
-  return props.job.stage === "translate" && !isFailed.value ? (index < 3 ? "整理补译中…" : "排队中") : "待处理";
+  return props.job.stage === "translate" && !isFailed.value && !props.pollFailed
+    ? index < 3
+      ? "整理补译中…"
+      : "排队中"
+    : "待处理";
 }
 </script>
 
 <template>
   <div class="agent-overlay" role="status" aria-live="polite" aria-label="AI 正在自动排版">
-    <div class="agent-panel" :class="{ 'is-warn': isFailed }">
+    <div class="agent-panel" :class="{ 'is-warn': isWarn }">
       <div class="agent-head">
         <img class="agent-bot" src="/assets/robot-cameo.png" width="34" height="44" alt="" />
         <div class="agent-head-copy">
@@ -131,21 +147,26 @@ function chunkStatusText(status: "pending" | "done" | "failed", index: number): 
                 class="agent-chunk-item"
                 :class="`is-${ch.status}`"
               >
-                <span class="agent-chunk-mark" aria-hidden="true">
-                  <template v-if="ch.status === 'done'">✓</template>
-                  <template v-else-if="ch.status === 'failed'">!</template>
-                  <span v-else class="agent-chunk-dot" />
-                </span>
-                <span class="agent-chunk-label">{{ ch.label }}</span>
-                <span class="agent-chunk-state">{{ chunkStatusText(ch.status, idx) }}</span>
-                <button
-                  v-if="ch.status === 'failed'"
-                  type="button"
-                  class="agent-inline-retry"
-                  @click="emit('retry', 'chunk', ch.chunkId)"
-                >
-                  重试
-                </button>
+                <div class="agent-chunk-row">
+                  <span class="agent-chunk-mark" aria-hidden="true">
+                    <template v-if="ch.status === 'done'">✓</template>
+                    <template v-else-if="ch.status === 'failed'">!</template>
+                    <span v-else class="agent-chunk-dot" />
+                  </span>
+                  <span class="agent-chunk-label">{{ ch.label }}</span>
+                  <span class="agent-chunk-state">{{ chunkStatusText(ch.status, idx) }}</span>
+                  <button
+                    v-if="ch.status === 'failed'"
+                    type="button"
+                    class="agent-inline-retry"
+                    @click="emit('retry', 'chunk', ch.chunkId)"
+                  >
+                    重试
+                  </button>
+                </div>
+                <p v-if="ch.status === 'failed' && ch.error" class="agent-chunk-error">
+                  {{ ch.error }}
+                </p>
               </li>
             </ul>
           </div>
@@ -171,7 +192,9 @@ function chunkStatusText(status: "pending" | "done" | "failed", index: number): 
               <span class="agent-step-meta">
                 {{
                   planState === "active"
-                    ? "分析中…"
+                    ? job.stageNotice
+                      ? "重试中…"
+                      : "分析中…"
                     : planState === "done"
                       ? "已完成"
                       : planState === "failed"
@@ -180,6 +203,9 @@ function chunkStatusText(status: "pending" | "done" | "failed", index: number): 
                 }}
               </span>
             </div>
+            <p v-if="planState === 'active' && job.stageNotice" class="agent-stage-notice">
+              {{ job.stageNotice }}
+            </p>
             <p class="agent-step-desc">
               {{
                 planState === "active"
@@ -204,15 +230,33 @@ function chunkStatusText(status: "pending" | "done" | "failed", index: number): 
       </ol>
 
       <div class="agent-footer">
-        <template v-if="isFailed">
-          <span class="agent-foot-hint">其余已完成章节已保存，可重试或直接进入编辑。</span>
+        <template v-if="pollFailed">
+          <span class="agent-foot-hint">刷新状态仅重新查询当前任务，不会重复发起排版。</span>
           <div class="row" style="gap: 8px">
+            <button type="button" class="ghost" @click="emit('dismiss')">先进入编辑</button>
+            <button type="button" class="primary" :disabled="refreshing" @click="emit('refresh')">
+              {{ refreshing ? "查询中…" : "刷新状态" }}
+            </button>
+          </div>
+        </template>
+        <template v-else-if="isFailed">
+          <span class="agent-foot-hint">已完成章节已保存；可刷新查询状态，或仅重试失败单元。</span>
+          <div class="row" style="gap: 8px">
+            <button type="button" class="ghost" :disabled="refreshing" @click="emit('refresh')">
+              {{ refreshing ? "查询中…" : "刷新状态" }}
+            </button>
             <button type="button" class="ghost" @click="emit('dismiss')">先进入编辑</button>
             <button type="button" class="primary" @click="emit('retry')">仅重试失败单元</button>
           </div>
         </template>
         <template v-else>
-          <span class="agent-foot-hint">右侧手机预览同步更新，切离页面不中断任务</span>
+          <span class="agent-foot-hint">
+            {{
+              articleRefreshFailed
+                ? "正文预览刷新暂未同步，仍在持续查询任务进度"
+                : "右侧手机预览同步更新，切离页面不中断任务"
+            }}
+          </span>
           <button type="button" class="link" @click="emit('leave')">返回稿件列表</button>
         </template>
       </div>

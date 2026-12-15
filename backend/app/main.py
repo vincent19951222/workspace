@@ -43,7 +43,7 @@ from .article_service import (
 )
 from .diff_service import get_article_diff
 from .assets_service import AssetValidationError, store_validated_image
-from .auth import issue_session_cookie, verify_admin_access, verify_team_access
+from .auth import is_unified_passcode, issue_session_cookie, verify_admin_access, verify_team_access
 from .config import (
     IP_ASSET_WHITELIST,
     IP_ROOT,
@@ -193,6 +193,8 @@ def create_app(
                 detail={"code": "INVALID_PASSCODE", "message": "团队口令不正确"},
             )
         issue_session_cookie(response, settings, "team", request=request)
+        if is_unified_passcode(settings):
+            issue_session_cookie(response, settings, "admin", request=request)
         return {"ok": True}
 
     @app.post("/api/auth/admin/login")
@@ -208,6 +210,8 @@ def create_app(
                 detail={"code": "INVALID_ADMIN_PASSCODE", "message": "管理员口令不正确"},
             )
         issue_session_cookie(response, settings, "admin", request=request)
+        if is_unified_passcode(settings):
+            issue_session_cookie(response, settings, "team", request=request)
         return {"ok": True}
 
     # ------------------------------------------------------------------

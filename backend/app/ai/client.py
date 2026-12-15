@@ -299,6 +299,7 @@ class OpenAIResponsesClient:
         max_output_tokens: int = 4096,
         max_retries: int = 2,
         reasoning_effort: str | None = None,
+        on_event: Callable[[str, dict[str, Any]], None] | None = None,
     ) -> dict[str, Any]:
         """调用 Responses API 并解析严格 JSON 对象（支持多渠道与 DeepSeek 思考档位及兼容降级）。"""
         if not self.is_configured:
@@ -311,6 +312,16 @@ class OpenAIResponsesClient:
         transient_retries = 0
         json_retries = 0
         is_probe = schema_name == "health_probe"
+        http_calls = 0
+        started = time.perf_counter()
+
+        def emit(ev: str, **extra: Any) -> None:
+            if on_event is None:
+                return
+            try:
+                on_event(ev, extra)
+            except Exception:
+                return
 
         while True:
             text_format: dict[str, Any]
@@ -345,6 +356,7 @@ class OpenAIResponsesClient:
             if eff_effort:
                 req_body["reasoning"] = {"effort": eff_effort}
 
+            http_calls += 1
             try:
                 raw_resp = self._post_once(req_body, timeout_s=req_timeout)
                 text = extract_responses_text(raw_resp)
@@ -352,30 +364,107 @@ class OpenAIResponsesClient:
                 parsed = json.loads(cleaned)
                 if not isinstance(parsed, dict):
                     raise AIInvalidJsonError("模型返回的 JSON 顶层必须是对象。")
+                emit(
+                    "ai_call_done",
+                    schema=schema_name,
+                    profile_id=self.profile.id,
+                    model=self.profile.model,
+                    json_mode="json_schema" if use_schema else "json_object",
+                    reasoning_effort=eff_effort or "none",
+                    call_count=http_calls,
+                    duration_ms=int((time.perf_counter() - started) * 1000),
+                    status="ok",
+                )
                 return parsed
             except AIError as exc:
                 # 兼容不完全支持 json_schema 的网关：仅在首次 400 且启用 schema 时降级 json_object
                 if exc.code == "AI_BAD_REQUEST" and use_schema:
                     use_schema = False
+                    emit(
+                        "ai_param_fallback",
+                        schema=schema_name,
+                        profile_id=self.profile.id,
+                        model=self.profile.model,
+                        fallback="json_schema->json_object",
+                        attempt=http_calls,
+                    )
                     continue
                 # 兼容不接受 reasoning.effort="none" 的网关：自动回退到 low
                 if exc.code == "AI_BAD_REQUEST" and eff_effort == "none" and not effort_fallback_used:
                     eff_effort = "low"
                     effort_fallback_used = True
+                    emit(
+                        "ai_param_fallback",
+                        schema=schema_name,
+                        profile_id=self.profile.id,
+                        model=self.profile.model,
+                        fallback="effort:none->low",
+                        attempt=http_calls,
+                    )
                     continue
                 # DeepSeek json_object 偶发空内容或坏 JSON 时允许重试 1 次
                 if exc.code == "AI_INVALID_JSON" and json_retries < 1 and max_retries > 0:
                     json_retries += 1
+                    emit(
+                        "ai_param_fallback",
+                        schema=schema_name,
+                        profile_id=self.profile.id,
+                        model=self.profile.model,
+                        fallback="retry_invalid_json",
+                        attempt=http_calls,
+                    )
                     continue
                 if exc.code in {"AI_RATE_LIMIT", "AI_UPSTREAM_5XX"} and transient_retries < max_retries:
                     transient_retries += 1
+                    emit(
+                        "ai_param_fallback",
+                        schema=schema_name,
+                        profile_id=self.profile.id,
+                        model=self.profile.model,
+                        fallback=f"retry_{exc.code.lower()}",
+                        attempt=http_calls,
+                    )
                     self._sleep(min(2.0 * transient_retries, 4.0))
                     continue
+                emit(
+                    "ai_call_failed",
+                    schema=schema_name,
+                    profile_id=self.profile.id,
+                    model=self.profile.model,
+                    json_mode="json_schema" if use_schema else "json_object",
+                    reasoning_effort=eff_effort or "none",
+                    call_count=http_calls,
+                    duration_ms=int((time.perf_counter() - started) * 1000),
+                    status="failed",
+                    error_code=exc.code,
+                    error_type=type(exc).__name__,
+                )
                 raise
             except ValueError as exc:
                 if json_retries < 1 and max_retries > 0:
                     json_retries += 1
+                    emit(
+                        "ai_param_fallback",
+                        schema=schema_name,
+                        profile_id=self.profile.id,
+                        model=self.profile.model,
+                        fallback="retry_json_decode",
+                        attempt=http_calls,
+                    )
                     continue
+                emit(
+                    "ai_call_failed",
+                    schema=schema_name,
+                    profile_id=self.profile.id,
+                    model=self.profile.model,
+                    json_mode="json_schema" if use_schema else "json_object",
+                    reasoning_effort=eff_effort or "none",
+                    call_count=http_calls,
+                    duration_ms=int((time.perf_counter() - started) * 1000),
+                    status="failed",
+                    error_code="AI_INVALID_JSON",
+                    error_type=type(exc).__name__,
+                )
                 raise AIInvalidJsonError("模型输出无法解析为合法 JSON。") from exc
 
     def generate_image(

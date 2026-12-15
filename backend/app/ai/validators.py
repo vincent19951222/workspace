@@ -8,6 +8,7 @@
 
 from __future__ import annotations
 
+import math
 import re
 from typing import Any
 
@@ -15,6 +16,47 @@ from ..renderer import hs
 
 VALID_CARD_TYPES = {"comic", "info", "compare", "flow", "checklist", "scene"}
 FORBIDDEN_PROMPT_PHRASES = ("见项目规范", "见上文", "同上")
+
+
+def max_splits_for_cjk(cjk: int) -> int:
+    """按原段汉字数计算单段允许拆分的最大段数（仅适用于普通正文与引用）。"""
+    return max(4, min(12, math.ceil(max(0, int(cjk)) / 60)))
+
+
+def _validate_warnings(data: dict[str, Any]) -> None:
+    if "warnings" not in data or data["warnings"] is None:
+        data["warnings"] = []
+        return
+    warns = data["warnings"]
+    if not isinstance(warns, list) or any(not isinstance(w, str) for w in warns):
+        raise AIValidationError("warnings 必须为字符串数组。", field="warnings")
+
+
+def _validate_copy_pairs(copy_val: Any, *, field: str) -> list[list[str]]:
+    if copy_val is None:
+        return []
+    if not isinstance(copy_val, list):
+        raise AIValidationError(f"{field} 必须为 [[中文, 英文], ...] 二维字符串数组。", field=field)
+    for idx, pair in enumerate(copy_val):
+        if (
+            not isinstance(pair, list)
+            or len(pair) != 2
+            or not isinstance(pair[0], str)
+            or not isinstance(pair[1], str)
+        ):
+            raise AIValidationError(
+                f"{field}[{idx}] 必须为一对 [中文, 英文] 字符串数组。",
+                field=field,
+            )
+    return copy_val
+
+
+def _validate_str_list(val: Any, *, field: str) -> list[str]:
+    if val is None:
+        return []
+    if not isinstance(val, list) or any(not isinstance(item, str) for item in val):
+        raise AIValidationError(f"{field} 必须为字符串数组。", field=field)
+    return val
 
 
 class AIValidationError(ValueError):
@@ -229,7 +271,15 @@ def validate_section_refine(
     expected_ids: list[str],
     heading_ids: set[str] | None = None,
     protected_ids: set[str],
+    max_splits_by_id: dict[str, int] | None = None,
 ) -> dict[str, Any]:
+    if not isinstance(data, dict):
+        raise AIValidationError("返回顶层必须为 JSON 对象。", field="root")
+    for tf in ("titleZh", "titleEn"):
+        if tf in data and data[tf] is not None and not isinstance(data[tf], str):
+            raise AIValidationError(f"{tf} 必须为字符串。", field=tf)
+    _validate_warnings(data)
+
     blocks = data.get("blocks")
     if not isinstance(blocks, list) or not blocks:
         raise AIValidationError("blocks 必须是非空数组。", field="blocks")
@@ -249,8 +299,15 @@ def validate_section_refine(
                 field="blocks.sourceIds",
             )
         kind = blk.get("kind")
-        if kind not in {"heading", "paragraph", "blockquote", "elder", "robot", "protected"}:
+        if not isinstance(kind, str) or kind not in {"heading", "paragraph", "blockquote", "elder", "robot", "protected"}:
             raise AIValidationError(f"blocks[{idx}].kind 非法：{kind}", field="blocks.kind")
+        for lang_field in ("zh", "en"):
+            val = blk.get(lang_field, "")
+            if not isinstance(val, str):
+                raise AIValidationError(f"blocks[{idx}].{lang_field} 必须为字符串。", field=f"blocks.{lang_field}")
+        if "translated" in blk and not isinstance(blk["translated"], bool):
+            raise AIValidationError(f"blocks[{idx}].translated 必须为布尔值。", field="blocks.translated")
+
         sid = sids[0]
         if sid not in expected_set:
             raise AIValidationError(f"引用了未知或越界的 sourceId：{sid}", field="blocks.sourceIds")
@@ -265,8 +322,12 @@ def validate_section_refine(
             if sid in protected_ids or kind not in {"paragraph", "blockquote", "elder", "robot"}:
                 raise AIValidationError(f"块 {sid}（kind={kind}）禁止拆分，仅允许拆分长正文段或引用段。", field="blocks.sourceIds")
             counts[sid] = counts.get(sid, 0) + 1
-            if counts[sid] > 4:
-                raise AIValidationError(f"段落 {sid} 拆分过多（超过 4 段），请控制在 2～3 个短段以内。", field="blocks.sourceIds")
+            split_limit = max(4, int((max_splits_by_id or {}).get(sid, 4)))
+            if counts[sid] > split_limit:
+                raise AIValidationError(
+                    f"段落 {sid} 拆分过多（超过 {split_limit} 段），请控制在 {split_limit} 段以内。",
+                    field="blocks.sourceIds",
+                )
         else:
             if sid in counts:
                 raise AIValidationError(f"段落 {sid} 的拆分结果必须紧挨连续输出，不可穿插其他段落。", field="blocks.sourceIds")
@@ -338,6 +399,13 @@ def validate_full_plan(
     min_ratio: float = 0.35,
     max_ratio: float = 0.65,
 ) -> dict[str, Any]:
+    if not isinstance(data, dict):
+        raise AIValidationError("返回顶层必须为 JSON 对象。", field="root")
+    _validate_warnings(data)
+    for opt_str_field in ("articleType", "headingReason", "ratioReason"):
+        if opt_str_field in data and data[opt_str_field] is not None and not isinstance(data[opt_str_field], str):
+            raise AIValidationError(f"{opt_str_field} 必须为字符串。", field=opt_str_field)
+
     # 兼容旧版规划结果。新请求由结构化输出强制选择一条。
     signature_id = data.setdefault("signatureId", "manuals")
     if not isinstance(signature_id, str) or signature_id not in hs.SIGNATURES:
@@ -345,7 +413,12 @@ def validate_full_plan(
     cover = data.get("cover")
     if not isinstance(cover, dict) or cover.get("type") != "cover":
         raise AIValidationError("cover 必须存在且 type 为 'cover'。", field="cover")
-    cover["roles"] = [r for r in (cover.get("roles") or []) if r in available_roles]
+    if "goal" in cover and cover["goal"] is not None and not isinstance(cover["goal"], str):
+        raise AIValidationError("cover.goal 必须为字符串。", field="cover.goal")
+    cover_roles = _validate_str_list(cover.get("roles"), field="cover.roles")
+    cover["roles"] = [r for r in cover_roles if r in available_roles]
+    if "copy" in cover:
+        cover["copy"] = _validate_copy_pairs(cover.get("copy"), field="cover.copy")
 
     groups = data.get("groups")
     if not isinstance(groups, list):
@@ -366,8 +439,8 @@ def validate_full_plan(
                 or (after and bool(after[0].strip()) != bool(after[1].strip()))):
             raise AIValidationError("图后说明需要中英两段或同时留空。", field="groups.after")
         sids = grp.get("sourceIds")
-        if not isinstance(sids, list) or not sids:
-            raise AIValidationError(f"groups[{g_idx}].sourceIds 不能为空。", field="groups.sourceIds")
+        if not isinstance(sids, list) or not sids or any(not isinstance(sid, str) for sid in sids):
+            raise AIValidationError(f"groups[{g_idx}].sourceIds 必须是非空字符串数组。", field="groups.sourceIds")
 
         if any(sid in boundaries for sid in sids[1:]):
             raise AIValidationError("配图不能跨越新章节或分隔线，请拆分图组。", field="groups.sourceIds")
@@ -395,16 +468,33 @@ def validate_full_plan(
 
         cards = grp.get("cards")
         if not isinstance(cards, list) or not cards:
+            if "type" in grp or "goal" in grp:
+                raise AIValidationError(
+                    f"groups[{g_idx}] 缺少 cards 数组，请把卡片对象放入 cards 内，不要直接平铺在 groups 中。",
+                    field="groups.cards",
+                )
             raise AIValidationError(f"groups[{g_idx}].cards 至少包含一张卡片。", field="groups.cards")
         for c_idx, card in enumerate(cards):
-            if card.get("type") not in VALID_CARD_TYPES:
-                raise AIValidationError(f"groups[{g_idx}].cards[{c_idx}].type 非法：{card.get('type')}", field="groups.cards.type")
-            bad_roles = [r for r in (card.get("roles") or []) if r not in available_roles]
+            if not isinstance(card, dict):
+                raise AIValidationError(f"groups[{g_idx}].cards[{c_idx}] 必须是对象。", field="groups.cards")
+            ctype = card.get("type")
+            if not isinstance(ctype, str) or ctype not in VALID_CARD_TYPES:
+                raise AIValidationError(f"groups[{g_idx}].cards[{c_idx}].type 非法：{ctype}", field="groups.cards.type")
+            for str_f in ("name", "goal"):
+                if str_f in card and card[str_f] is not None and not isinstance(card[str_f], str):
+                    raise AIValidationError(
+                        f"groups[{g_idx}].cards[{c_idx}].{str_f} 必须为字符串。",
+                        field=f"groups.cards.{str_f}",
+                    )
+            card_roles = _validate_str_list(card.get("roles"), field="groups.cards.roles")
+            bad_roles = [r for r in card_roles if r not in available_roles]
             if bad_roles:
                 raise AIValidationError(
                     f"groups[{g_idx}].cards[{c_idx}].roles 包含未就绪或不在白名单的角色：{bad_roles}",
                     field="groups.cards.roles",
                 )
+            if "copy" in card:
+                card["copy"] = _validate_copy_pairs(card.get("copy"), field="groups.cards.copy")
 
     if pair_cjk_map:
         total_cjk = sum(max(0, int(v)) for v in pair_cjk_map.values())
@@ -429,15 +519,24 @@ def validate_card_prompt(
     *,
     available_refs: set[str],
 ) -> dict[str, Any]:
+    if not isinstance(data, dict):
+        raise AIValidationError("返回顶层必须为 JSON 对象。", field="root")
+    _validate_warnings(data)
+    for str_f in ("summary", "captionZh", "captionEn", "ratio", "prompt", "splitReason"):
+        if str_f in data and data[str_f] is not None and not isinstance(data[str_f], str):
+            raise AIValidationError(f"{str_f} 必须为字符串。", field=str_f)
+    if "splitNeeded" in data and not isinstance(data["splitNeeded"], bool):
+        raise AIValidationError("splitNeeded 必须为布尔值。", field="splitNeeded")
+    if "copy" in data:
+        data["copy"] = _validate_copy_pairs(data.get("copy"), field="copy")
+
     prompt_text = str(data.get("prompt") or "").strip()
     if not prompt_text and not data.get("splitNeeded"):
         raise AIValidationError("splitNeeded 为 false 时 prompt 不能为空。", field="prompt")
     for phrase in FORBIDDEN_PROMPT_PHRASES:
         if phrase in prompt_text:
             raise AIValidationError(f"prompt 中禁止出现「{phrase}」，请把约束直接写入提示词本身。", field="prompt")
-    ref_ids = data.get("refIds") or []
-    if not isinstance(ref_ids, list):
-        raise AIValidationError("refIds 必须是数组。", field="refIds")
+    ref_ids = _validate_str_list(data.get("refIds"), field="refIds")
     invalid_refs = [r for r in ref_ids if r not in available_refs]
     if invalid_refs:
         raise AIValidationError(f"refIds 包含不存在或不在白名单的参考图：{invalid_refs}", field="refIds")
@@ -450,6 +549,11 @@ def validate_card_revise(
     expected_target_id: str,
     available_refs: set[str],
 ) -> dict[str, Any]:
+    if not isinstance(data, dict):
+        raise AIValidationError("返回顶层必须为 JSON 对象。", field="root")
+    _validate_warnings(data)
+    if "changeSummary" in data and data["changeSummary"] is not None and not isinstance(data["changeSummary"], str):
+        raise AIValidationError("changeSummary 必须为字符串。", field="changeSummary")
     if data.get("targetId") != expected_target_id:
         raise AIValidationError(
             f"targetId 不匹配（期望 {expected_target_id}，实际 {data.get('targetId')}）。",
@@ -459,10 +563,18 @@ def validate_card_revise(
     if rep is not None:
         if not isinstance(rep, dict):
             raise AIValidationError("replacement 必须为对象或 null。", field="replacement")
+        ctype = rep.get("cardType")
+        if ctype is not None and (not isinstance(ctype, str) or ctype not in (VALID_CARD_TYPES | {"cover"})):
+            raise AIValidationError(f"replacement.cardType 非法：{ctype}", field="replacement.cardType")
         validate_card_prompt(
             {
+                "summary": rep.get("summary", ""),
+                "captionZh": rep.get("captionZh", ""),
+                "captionEn": rep.get("captionEn", ""),
+                "ratio": rep.get("ratio", ""),
                 "prompt": rep.get("prompt", ""),
                 "refIds": rep.get("refIds", []),
+                "copy": rep.get("copy", []),
                 "splitNeeded": rep.get("splitNeeded", False),
             },
             available_refs=available_refs,

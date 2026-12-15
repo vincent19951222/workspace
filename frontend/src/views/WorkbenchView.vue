@@ -256,6 +256,11 @@ const showDiffModal = ref(false);
 const showDoneSummary = ref(false);
 const doneDiffStats = ref<ArticleDiffResponse["stats"] | null>(null);
 const overlayDismissedJobId = ref<string | null>(null);
+const jobPollFailed = ref(false);
+const refreshingJobStatus = ref(false);
+const articleRefreshFailed = ref(false);
+const completedSyncFailed = ref(false);
+const reloadingArticle = ref(false);
 const convertDialog = ref<{ pairIds: string[]; previewLines: { zh: string; en: string }[] } | null>(null);
 const convertBusy = ref(false);
 
@@ -442,12 +447,15 @@ const aiProgressPercent = computed(() => {
 const aiStageHint = computed(() => {
   const js = jobStatus.value;
   if (!js) return "";
+  if (jobPollFailed.value) {
+    return "暂时无法获取进度，后台任务可能仍在运行，可点击「刷新状态」重新查询原任务。";
+  }
   if (js.errorMessage) return js.errorMessage;
   if (js.stage === "translate") {
     return "正在并发整理中文并补译英文对照（点阵流光处即将落地），你随时可以直接修改中文正文，不会被覆盖。";
   }
   if (js.stage === "plan") {
-    return "双语正文已就绪，正在规划章节标题、封面和正文配图。";
+    return js.stageNotice || "双语正文已就绪，正在规划章节标题、封面和正文配图。";
   }
   if (js.stage === "cards") {
     return `正在逐张撰写生图提示词（${js.promptsDone}/${js.promptsTotal}），已经点亮的卡片现在就可以先打开制作配图。`;
@@ -497,9 +505,8 @@ function syncRemoteArticleInPoll(latest: ArticleDetail, forceDocSync = false) {
   const slotsOutOfSync =
     editorDoc !== null && extractSlotGroupIds(editorDoc) !== extractSlotGroupIds(latest.document);
   const needsDocSync =
-    forceDocSync ||
-    slotsOutOfSync ||
-    (latest.revision > article.value.revision && saveStatus.value === "saved");
+    saveStatus.value === "saved" &&
+    (forceDocSync || slotsOutOfSync || latest.revision > article.value.revision);
 
   if (needsDocSync) {
     if (editor.value?.view.composing) {
@@ -532,18 +539,46 @@ function syncRemoteArticleInPoll(latest: ArticleDetail, forceDocSync = false) {
 
 async function pollJob(jobId: string, skipInitialArticleFetch = false) {
   stopJobPolling();
+  let st: JobStatusResponse;
   try {
-    const st = await api.getJob(jobId);
+    st = await api.getJob(jobId);
     jobPollErrorCount = 0;
+    jobPollFailed.value = false;
     jobStatus.value = st;
-    const mustFetch = !skipInitialArticleFetch || st.status === "completed" || st.status === "partial_failed";
-    if (article.value && mustFetch) {
+  } catch {
+    // 仅任务查询本身失败才计入连续失败次数；连续失败 6 次后提示并允许手动刷新原任务
+    jobPollErrorCount += 1;
+    if (jobPollErrorCount < 6 && article.value) {
+      jobPollTimer = window.setTimeout(() => pollJob(jobId), 2500);
+    } else {
+      jobPollFailed.value = true;
+      ui.showToast("暂时无法获取进度，请点击「刷新状态」重新查询");
+    }
+    return;
+  }
+
+  // 分开处理文章刷新：文章刷新失败不中断任务轮询
+  const mustFetch = !skipInitialArticleFetch || st.status === "completed" || st.status === "partial_failed";
+  let articleSynced = !mustFetch;
+  if (article.value && mustFetch) {
+    try {
       const latest = await api.getArticle(article.value.id);
       syncRemoteArticleInPoll(latest, st.status === "completed" && saveStatus.value === "saved");
+      articleRefreshFailed.value = false;
+      completedSyncFailed.value = false;
+      articleSynced = true;
+    } catch {
+      articleRefreshFailed.value = true;
+      if (st.status === "completed") {
+        completedSyncFailed.value = true;
+      }
     }
-    if (st.status === "queued" || st.status === "running") {
-      jobPollTimer = window.setTimeout(() => pollJob(jobId), 1500);
-    } else if (st.status === "completed") {
+  }
+
+  if (st.status === "queued" || st.status === "running") {
+    jobPollTimer = window.setTimeout(() => pollJob(jobId), 1500);
+  } else if (st.status === "completed") {
+    if (articleSynced) {
       showDoneSummary.value = true;
       if (article.value) {
         api
@@ -554,13 +589,50 @@ async function pollJob(jobId: string, skipInitialArticleFetch = false) {
           .catch(() => {});
       }
       ui.showToast("AI 整理、双语补译与配图提示词已全部就绪，可点「对照原稿」核对改动");
+    } else {
+      showDoneSummary.value = false;
+      ui.showToast("排版已完成，文章刷新失败，请点击「重新加载」获取最新内容");
     }
-  } catch {
-    // 短暂网络/解析异常不直接杀掉轮询，最多自动重试 6 次
-    jobPollErrorCount += 1;
-    if (jobPollErrorCount <= 6 && article.value) {
-      jobPollTimer = window.setTimeout(() => pollJob(jobId), 2500);
+  }
+}
+
+async function refreshJobStatus() {
+  if (!jobStatus.value || refreshingJobStatus.value) return;
+  refreshingJobStatus.value = true;
+  jobPollErrorCount = 0;
+  try {
+    await pollJob(jobStatus.value.id);
+  } finally {
+    refreshingJobStatus.value = false;
+  }
+}
+
+async function reloadCompletedArticle() {
+  if (!article.value || reloadingArticle.value) return;
+  if (saveStatus.value !== "saved") {
+    ui.showToast("检测到未保存的编辑，已保留当前正文，请先保存或处理冲突后再重新加载");
+    return;
+  }
+  reloadingArticle.value = true;
+  try {
+    const latest = await api.getArticle(article.value.id);
+    syncRemoteArticleInPoll(latest, true);
+    articleRefreshFailed.value = false;
+    completedSyncFailed.value = false;
+    if (jobStatus.value?.status === "completed") {
+      showDoneSummary.value = true;
+      api
+        .getDiff(article.value.id)
+        .then((d) => {
+          doneDiffStats.value = d.stats;
+        })
+        .catch(() => {});
     }
+    ui.showToast("已重新加载最新正文");
+  } catch (e) {
+    ui.showToast(e instanceof ApiError ? e.message : "文章刷新失败，请稍后重试");
+  } finally {
+    reloadingArticle.value = false;
   }
 }
 
@@ -571,6 +643,9 @@ async function startAiAutoLayout() {
   showDoneSummary.value = false;
   doneDiffStats.value = null;
   overlayDismissedJobId.value = null;
+  jobPollFailed.value = false;
+  articleRefreshFailed.value = false;
+  completedSyncFailed.value = false;
   try {
     const st = await api.startAutoLayout(article.value.id);
     jobStatus.value = st;
@@ -606,6 +681,9 @@ async function rerunAiLayoutFromRaw() {
 async function retryJobUnit(targetType?: "chunk" | "card", targetId?: string) {
   if (!jobStatus.value) return;
   overlayDismissedJobId.value = null;
+  jobPollFailed.value = false;
+  articleRefreshFailed.value = false;
+  completedSyncFailed.value = false;
   try {
     const st = await api.retryJob(jobStatus.value.id, targetType, targetId);
     jobStatus.value = st;
@@ -690,6 +768,9 @@ async function loadArticle() {
   stopJobPolling();
   stopImageGenPolling();
   jobPollErrorCount = 0;
+  jobPollFailed.value = false;
+  articleRefreshFailed.value = false;
+  completedSyncFailed.value = false;
   showDoneSummary.value = false;
   doneDiffStats.value = null;
   overlayDismissedJobId.value = null;
@@ -1515,7 +1596,7 @@ watch(
             <div
               v-if="!showAgentOverlay && jobStatus && jobStatus.status !== 'completed' && !jobStatus.invalidated"
               class="ai-stage-card"
-              :class="{ 'is-warn': jobStatus.status === 'partial_failed' }"
+              :class="{ 'is-warn': jobStatus.status === 'partial_failed' || jobPollFailed }"
             >
               <div class="ai-stage-top">
                 <img class="ai-stage-bot" src="/assets/robot-cameo.png" alt="" />
@@ -1561,6 +1642,15 @@ watch(
                 </div>
                 <i class="spacer" />
                 <button
+                  v-if="jobPollFailed || jobStatus.status === 'partial_failed'"
+                  type="button"
+                  :class="jobPollFailed ? 'primary' : 'ghost'"
+                  :disabled="refreshingJobStatus"
+                  @click="refreshJobStatus"
+                >
+                  {{ refreshingJobStatus ? "查询中…" : "刷新状态" }}
+                </button>
+                <button
                   v-if="jobStatus.status === 'partial_failed'"
                   type="button"
                   class="primary"
@@ -1572,23 +1662,36 @@ watch(
               <small style="color: var(--ink-2); display: block; margin-top: 8px; line-height: 1.5">
                 {{ aiStageHint }}
               </small>
+              <small
+                v-if="articleRefreshFailed && !jobPollFailed"
+                style="color: var(--warn); display: block; margin-top: 4px; line-height: 1.45"
+              >
+                文章正文暂未刷新成功，仍在持续查询任务进度。
+              </small>
               <div class="ai-progress-track">
                 <div class="ai-progress-fill" :style="{ width: `${aiProgressPercent}%` }" />
               </div>
               <div
                 v-if="jobStatus.chunks.some((c) => c.status === 'failed')"
-                class="row"
-                style="margin-top: 8px; flex-wrap: wrap"
+                style="margin-top: 8px; display: flex; flex-direction: column; gap: 6px"
               >
-                <button
+                <div
                   v-for="ch in jobStatus.chunks.filter((c) => c.status === 'failed')"
                   :key="ch.chunkId"
-                  type="button"
-                  class="error"
-                  @click="retryJobUnit('chunk', ch.chunkId)"
+                  class="row"
+                  style="flex-wrap: wrap; gap: 8px"
                 >
-                  重试 {{ ch.label }}
-                </button>
+                  <button
+                    type="button"
+                    class="error"
+                    @click="retryJobUnit('chunk', ch.chunkId)"
+                  >
+                    重试 {{ ch.label }}
+                  </button>
+                  <small v-if="ch.error" style="color: var(--err); line-height: 1.45">
+                    {{ ch.error }}
+                  </small>
+                </div>
               </div>
               <div
                 v-if="Object.values(jobStatus.cards).some((c) => c.status === 'failed')"
@@ -1607,8 +1710,20 @@ watch(
               </div>
             </div>
 
+            <!-- Completed Job but Article Refresh Failed Bar -->
+            <div v-if="completedSyncFailed && jobStatus?.status === 'completed'" class="ai-done-bar is-warn">
+              <strong style="color: var(--warn)">排版已完成，文章刷新失败</strong>
+              <span style="color: var(--ink-2)">
+                后台排版已完成，当前页面尚未同步最新正文，请手动重新加载（不会覆盖未保存编辑）。
+              </span>
+              <i class="spacer" />
+              <button type="button" class="primary" :disabled="reloadingArticle" @click="reloadCompletedArticle">
+                {{ reloadingArticle ? "加载中…" : "重新加载" }}
+              </button>
+            </div>
+
             <!-- Non-intrusive Completion Summary Bar -->
-            <div v-if="showDoneSummary && jobStatus?.status === 'completed'" class="ai-done-bar">
+            <div v-if="showDoneSummary && !completedSyncFailed && jobStatus?.status === 'completed'" class="ai-done-bar">
               <strong style="color: var(--green)">✓ AI 排版完成</strong>
               <span v-if="doneDiffStats" style="color: var(--ink-2)">
                 润色 {{ doneDiffStats.polishedCount }} 段中文 · 补译 {{ doneDiffStats.translatedCount }} 段英文 · 规划 {{ doneDiffStats.hasCover ? "1 封面 + " : "" }}{{ doneDiffStats.bodyCardCount }} 正文图
@@ -1881,8 +1996,12 @@ watch(
               v-if="showAgentOverlay && jobStatus"
               :job="jobStatus"
               :progress-percent="aiProgressPercent"
+              :poll-failed="jobPollFailed"
+              :refreshing="refreshingJobStatus"
+              :article-refresh-failed="articleRefreshFailed"
               @leave="router.push('/')"
               @retry="(tt, tid) => retryJobUnit(tt, tid)"
+              @refresh="refreshJobStatus"
               @dismiss="overlayDismissedJobId = jobStatus.id"
             />
           </Transition>

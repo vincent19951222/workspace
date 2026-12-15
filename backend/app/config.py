@@ -90,6 +90,7 @@ class Settings:
     data_dir: Path
     db_path: Path
     assets_dir: Path
+    logs_dir: Path
     default_author: str
     team_passcode: str
     admin_passcode: str
@@ -222,7 +223,7 @@ def load_settings(data_dir_override: Path | None = None) -> Settings:
         else Path(env.get("WORKBENCH_DATA_DIR") or (WORKBENCH_ROOT / "data")).resolve()
     )
     team_passcode = env.get("WORKBENCH_TEAM_PASSCODE", "").strip()
-    admin_passcode = env.get("WORKBENCH_ADMIN_PASSCODE", "").strip()
+    admin_passcode = env.get("WORKBENCH_ADMIN_PASSCODE", "").strip() or team_passcode
     require_team_auth = env.get("WORKBENCH_REQUIRE_AUTH", "").strip() in {"1", "true", "yes"} or bool(
         team_passcode
     )
@@ -316,11 +317,14 @@ def load_settings(data_dir_override: Path | None = None) -> Settings:
         timeout_seconds=ai_image_timeout_seconds,
     )
 
+    logs_dir = (data_dir / "logs") if data_dir_override is not None else (REPO_ROOT / "logs")
+
     settings = Settings(
         repo_root=REPO_ROOT,
         data_dir=data_dir,
         db_path=data_dir / "workbench.db",
         assets_dir=data_dir / "assets",
+        logs_dir=logs_dir,
         default_author=env.get("WORKBENCH_DEFAULT_AUTHOR")
         or env.get("WECHAT_DEFAULT_AUTHOR")
         or "HIT 扫地僧",

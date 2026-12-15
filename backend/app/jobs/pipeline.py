@@ -6,9 +6,10 @@ import inspect
 import json
 import re
 import sqlite3
+import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from typing import Any
+from typing import Any, Callable
 
 from fastapi import HTTPException, status
 
@@ -22,11 +23,13 @@ from ..ai.validators import (
     FULL_PLAN_SCHEMA,
     PROSE_FIX_SCHEMA,
     SECTION_REFINE_SCHEMA,
+    max_splits_for_cjk,
     validate_card_prompt,
     validate_card_revise,
     validate_full_plan,
     validate_section_refine,
 )
+from .pipeline_logger import PipelineLogger
 from ..article_service import load_article_bundle, save_recovery_snapshot
 from ..config import IP_ASSET_WHITELIST, Settings
 from ..db import Database, utc_now
@@ -222,8 +225,69 @@ class AIJobRunner:
         self.db = db
         self.settings = settings
         self._custom_client_factory = client_factory
+        self.pipeline_logger = PipelineLogger(settings.logs_dir)
         self._executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="hit-ai-job")
         self._recover_interrupted_jobs()
+
+    def _make_call_logger(
+        self,
+        *,
+        job_id: str,
+        article_id: str,
+        stage: str,
+        unit_id: str = "",
+    ) -> Callable[[str, dict[str, Any]], None] | None:
+        if not job_id:
+            return None
+
+        def _on_event(event: str, fields: dict[str, Any]) -> None:
+            self.pipeline_logger.log(
+                event,
+                job_id=job_id,
+                article_id=article_id,
+                stage=stage,
+                unit_id=unit_id,
+                **fields,
+            )
+
+        return _on_event
+
+    def _mark_unexpected_failure(
+        self,
+        job_id: str,
+        *,
+        article_id: str = "",
+        stage: str = "",
+        model: str = "",
+        exc: Exception,
+    ) -> None:
+        """兜底处理后台任务未预期异常：写安全日志，并仅把仍有效且排队/运行中的任务置为 partial_failed。"""
+        self.pipeline_logger.log(
+            "job_unexpected_error",
+            job_id=job_id,
+            article_id=article_id,
+            stage=stage,
+            model=model,
+            status="partial_failed",
+            error_code="UNEXPECTED_ERROR",
+            error_type=type(exc).__name__,
+        )
+        short_msg = f"后台排版遇到意外异常，已完成进度已保留，可稍后重试（任务号 {job_id}）。"
+        try:
+            with self.db.transaction() as conn:
+                conn.execute(
+                    """
+                    UPDATE jobs
+                    SET status = 'partial_failed',
+                        error_code = 'UNEXPECTED_ERROR',
+                        error_message = ?,
+                        updated_at = ?
+                    WHERE id = ? AND invalidated = 0 AND status IN ('queued', 'running')
+                    """,
+                    (short_msg, utc_now(), job_id),
+                )
+        except Exception:
+            return
 
     def get_client(self, *, profile_id: str | None = None) -> OpenAIResponsesClient:
         profile = resolve_active_text_profile(self.db, self.settings, profile_id_override=profile_id)
@@ -317,6 +381,7 @@ class AIJobRunner:
             job_id = f"job_{uuid.uuid4().hex[:10]}"
             progress = {
                 "stage": "translate",
+                "stageNotice": "",
                 "textProfileId": client.profile.id,
                 "textModel": client.profile.model,
                 "outline": outline,
@@ -394,6 +459,7 @@ class AIJobRunner:
                 "status": row["status"],
                 "invalidated": bool(row["invalidated"]),
                 "stage": progress.get("stage", "translate"),
+                "stageNotice": progress.get("stageNotice", ""),
                 "textProfileId": progress.get("textProfileId", ""),
                 "textModel": progress.get("textModel", ""),
                 "sectionsDone": sections_done,
@@ -447,6 +513,7 @@ class AIJobRunner:
                 active_client = self.get_client()
                 progress["textProfileId"] = active_client.profile.id
                 progress["textModel"] = active_client.profile.model
+                progress["stageNotice"] = ""
                 reset_any = False
 
                 if target_type == "chunk" and target_id:
@@ -504,9 +571,20 @@ class AIJobRunner:
         json_schema: dict[str, Any],
         validator: Any,
         max_output_tokens: int = 4096,
+        job_id: str = "",
+        article_id: str = "",
+        stage: str = "",
+        unit_id: str = "",
+        on_validation_retry: Callable[[AIValidationError, int], None] | None = None,
     ) -> dict[str, Any]:
         """调用模型并执行语义校验；若语义校验失败，携精确字段原因做一次定向修正。"""
         current_payload = dict(payload)
+        on_event = self._make_call_logger(
+            job_id=job_id,
+            article_id=article_id,
+            stage=stage,
+            unit_id=unit_id,
+        )
         for attempt in range(2):
             raw = client.call_json(
                 instructions=instructions,
@@ -514,11 +592,28 @@ class AIJobRunner:
                 schema_name=schema_name,
                 json_schema=json_schema,
                 max_output_tokens=max_output_tokens,
+                on_event=on_event,
             )
             try:
                 return validator(raw)
             except AIValidationError as exc:
+                if job_id:
+                    self.pipeline_logger.log(
+                        "validation_failed",
+                        job_id=job_id,
+                        article_id=article_id,
+                        stage=stage,
+                        unit_id=unit_id,
+                        schema=schema_name,
+                        profile_id=client.profile.id,
+                        model=client.profile.model,
+                        attempt=attempt + 1,
+                        validation_field=exc.field or "unknown",
+                        error_type=type(exc).__name__,
+                    )
                 if attempt == 0:
+                    if on_validation_retry is not None:
+                        on_validation_retry(exc, attempt + 2)
                     current_payload["validationErrorToFix"] = {
                         "field": exc.field,
                         "reason": exc.message,
@@ -537,11 +632,18 @@ class AIJobRunner:
         is_first_chunk: bool,
         outline: list[str],
         title_zh: str,
+        job_id: str = "",
+        article_id: str = "",
     ) -> dict[str, Any]:
         """整理与补译单个批次；如遇输出截断，按段缩小批次且不切开中英配对。"""
         instructions = compose_instructions("section_refine.txt", db=self.db)
         expected_ids = [it["id"] for it in items]
         protected_ids = {it["id"] for it in items if it["protected"]}
+        max_splits_by_id = {
+            it["id"]: max_splits_for_cjk(it["cjk"])
+            for it in items
+            if not it["protected"] and it["kind"] != "heading"
+        }
         payload = {
             "chunkId": chunk_id,
             "isFirstChunk": is_first_chunk,
@@ -555,6 +657,7 @@ class AIJobRunner:
                     "en": "" if it["protected"] else it["en"],
                     "cjk": 0 if it["protected"] else it["cjk"],
                     "protected": it["protected"],
+                    "maxSplits": 1 if (it["protected"] or it["kind"] == "heading") else max_splits_by_id[it["id"]],
                 }
                 for it in items
             ],
@@ -567,9 +670,16 @@ class AIJobRunner:
                 schema_name="section_refine",
                 json_schema=SECTION_REFINE_SCHEMA,
                 validator=lambda d: validate_section_refine(
-                    d, expected_ids=expected_ids, protected_ids=protected_ids,
+                    d,
+                    expected_ids=expected_ids,
+                    protected_ids=protected_ids,
                     heading_ids={it["id"] for it in items if it["kind"] == "heading"},
+                    max_splits_by_id=max_splits_by_id,
                 ),
+                job_id=job_id,
+                article_id=article_id,
+                stage="translate",
+                unit_id=chunk_id,
             )
         except AITruncatedError:
             if len(items) <= 1:
@@ -597,6 +707,8 @@ class AIJobRunner:
                 is_first_chunk=is_first_chunk,
                 outline=outline,
                 title_zh=title_zh,
+                job_id=job_id,
+                article_id=article_id,
             )
             right = self._refine_items_recursive(
                 client=client,
@@ -605,6 +717,8 @@ class AIJobRunner:
                 is_first_chunk=False,
                 outline=outline,
                 title_zh=title_zh,
+                job_id=job_id,
+                article_id=article_id,
             )
             return {
                 "titleZh": left.get("titleZh", ""),
@@ -619,6 +733,9 @@ class AIJobRunner:
         client: OpenAIResponsesClient,
         orig_items: list[dict[str, Any]],
         refined_blocks: list[dict[str, Any]],
+        job_id: str = "",
+        article_id: str = "",
+        chunk_id: str = "",
     ) -> tuple[list[dict[str, Any]], dict[str, dict[str, Any]], list[str]]:
         """执行原稿 vs AI 改写后的中文文风增量检查；对 AI 新增硬违规限一次局部修正并复检。"""
         prose_notes: dict[str, dict[str, Any]] = {}
@@ -670,13 +787,23 @@ class AIJobRunner:
                     schema_name="prose_fix",
                     json_schema=PROSE_FIX_SCHEMA,
                     max_output_tokens=2048,
+                    on_event=self._make_call_logger(
+                        job_id=job_id,
+                        article_id=article_id,
+                        stage="translate",
+                        unit_id=chunk_id,
+                    ),
                 )
-                for item in fixed_resp.get("items") or []:
-                    nid = item.get("id")
-                    if nid in block_by_id and isinstance(item.get("zh"), str) and item["zh"].strip():
-                        block_by_id[nid]["zh"] = item["zh"].strip()
-                        if isinstance(item.get("en"), str) and item["en"].strip():
-                            block_by_id[nid]["en"] = item["en"].strip()
+                fixed_items = fixed_resp.get("items")
+                if isinstance(fixed_items, list):
+                    for item in fixed_items:
+                        if not isinstance(item, dict):
+                            continue
+                        nid = item.get("id")
+                        if isinstance(nid, str) and nid in block_by_id and isinstance(item.get("zh"), str) and item["zh"].strip():
+                            block_by_id[nid]["zh"] = item["zh"].strip()
+                            if isinstance(item.get("en"), str) and item["en"].strip():
+                                block_by_id[nid]["en"] = item["en"].strip()
 
                 # 复检一次
                 recheck_nodes = [(sid, blk["zh"]) for sid, blk in block_by_id.items() if blk.get("zh")]
@@ -906,6 +1033,11 @@ class AIJobRunner:
                 "availableRoles": sorted(avail_role_ids),
             }
 
+            def _on_plan_validation_retry(_exc: AIValidationError, _next_attempt: int) -> None:
+                progress["stageNotice"] = "结构校验未通过，正在重试（2/2）"
+                self._save_progress(job_id, progress, status_val="running")
+
+            progress["stageNotice"] = ""
             plan = self._call_with_validation_retry(
                 client=client,
                 instructions=compose_instructions("full_plan.txt", db=self.db),
@@ -921,7 +1053,12 @@ class AIJobRunner:
                     structure=structure,
                     pair_cjk_map=pair_cjk_map,
                 ),
+                job_id=job_id,
+                article_id=article_id,
+                stage="plan",
+                on_validation_retry=_on_plan_validation_retry,
             )
+            progress["stageNotice"] = ""
 
             progress["warnings"].extend(plan.get("warnings") or [])
             # 将规划结果事务挂入最新稿（校验任务未失效 & 校验规划基准 revision 未过时）
@@ -1129,6 +1266,8 @@ class AIJobRunner:
         article_title: str,
         ip_rules: str,
         avail_refs: list[dict[str, str]],
+        job_id: str = "",
+        article_id: str = "",
     ) -> dict[str, Any]:
         avail_ref_ids = {r["id"] for r in avail_refs}
         payload = {
@@ -1152,6 +1291,10 @@ class AIJobRunner:
             schema_name="card_prompt",
             json_schema=CARD_PROMPT_SCHEMA,
             validator=lambda d: validate_card_prompt(d, available_refs=avail_ref_ids),
+            job_id=job_id,
+            article_id=article_id,
+            stage="cards",
+            unit_id=card_task["cardId"],
         )
 
     def _split_card_in_group(self, article_id: str, group_id: str, orig_card_id: str, split_reason: str) -> list[dict[str, Any]]:
@@ -1253,300 +1396,493 @@ class AIJobRunner:
 
     def run_job_sync(self, job_id: str) -> None:
         """同步执行任务状态机（供后台线程和 pytest 调用）。"""
-        conn = self.db.connect()
+        article_id = ""
+        current_stage = "init"
+        model_name = ""
+        job_started = time.perf_counter()
         try:
-            row = conn.execute("SELECT * FROM jobs WHERE id = ?", (job_id,)).fetchone()
-            if not row or row["invalidated"]:
-                return
-            article_id = row["article_id"]
-            progress = json.loads(row["progress_json"] or "{}")
-        finally:
-            conn.close()
-
-        locked_profile_id = str(progress.get("textProfileId") or "").strip() or None
-        client = self.get_client(profile_id=locked_profile_id)
-
-        self._save_progress(job_id, progress, status_val="running")
-
-        # ---------------- Stage 1: Concurrent Section Refine & Translate ----------------
-        pending_chunks = [ch for ch in (progress.get("chunks") or []) if ch["status"] != "done"]
-        if pending_chunks:
-            progress["stage"] = "translate"
-            self._save_progress(job_id, progress, status_val="running")
-
-            def process_one_chunk(ch: dict[str, Any]) -> tuple[str, bool, str, list[str]]:
-                if self._is_invalidated(job_id):
-                    return ch["chunkId"], False, "任务已失效", []
-                try:
-                    refined = self._refine_items_recursive(
-                        client=client,
-                        chunk_id=ch["chunkId"],
-                        items=ch["items"],
-                        is_first_chunk=bool(ch.get("isFirstChunk")),
-                        outline=progress.get("outline") or [],
-                        title_zh=progress.get("baselineTitle") or "",
-                    )
-                    refined_blocks, prose_notes, prose_warns = self._run_prose_check_and_single_fix(
-                        client=client,
-                        orig_items=ch["items"],
-                        refined_blocks=refined.get("blocks") or [],
-                    )
-                    refined["blocks"] = refined_blocks
-                    ok = self._write_back_chunk(
-                        job_id=job_id,
-                        article_id=article_id,
-                        chunk=ch,
-                        refined=refined,
-                        prose_notes=prose_notes,
-                        baseline_zh=progress.get("baselineZh") or {},
-                        baseline_title=progress.get("baselineTitle") or "",
-                    )
-                    if not ok:
-                        return ch["chunkId"], False, "任务已失效", []
-                    return ch["chunkId"], True, "", list(refined.get("warnings") or []) + prose_warns
-                except (AIError, AIValidationError) as exc:
-                    return ch["chunkId"], False, str(exc), []
-
-            with ThreadPoolExecutor(max_workers=3) as pool:
-                futures = [pool.submit(process_one_chunk, ch) for ch in pending_chunks]
-                for fut in as_completed(futures):
-                    cid, ok, err, warns = fut.result()
-                    for ch in progress["chunks"]:
-                        if ch["chunkId"] == cid:
-                            ch["status"] = "done" if ok else "failed"
-                            ch["error"] = "" if ok else err
-                    progress["warnings"].extend(warns)
-                    self._save_progress(job_id, progress, status_val="running")
-
-            if self._is_invalidated(job_id):
-                return
-            if any(ch["status"] != "done" for ch in progress["chunks"]):
-                self._save_progress(
-                    job_id,
-                    progress,
-                    status_val="partial_failed",
-                    error_code="SECTION_FAILED",
-                    error_message="部分章节整理或补译失败，已完成章节已保留，请仅重试问题章节。",
-                )
-                return
-
-            # 全部章节就绪后，执行全文中文文风复检（捕获跨段重复与句长信号，非阻断）
             conn = self.db.connect()
             try:
-                bundle = load_article_bundle(conn, article_id)
-                doc_nodes = bundle["article"]["document"].get("content") or []
-                all_zh = []
-                for idx, n in enumerate(doc_nodes):
-                    if n.get("type") in {"bilingualHeading", "bilingualPair"}:
-                        zh_md, _ = _extract_node_zh_en(n)
-                        if zh_md:
-                            all_zh.append((_node_stable_id(n, idx), zh_md))
-                full_report = check_chinese_nodes(all_zh)
-                progress["fullProseWarnings"] = [w.message for w in full_report.soft_issues[:8]]
-            except ProseCheckError as exc:
-                progress["warnings"].append(f"全文文风复检异常：{exc}")
+                row = conn.execute("SELECT * FROM jobs WHERE id = ?", (job_id,)).fetchone()
+                if not row or row["invalidated"]:
+                    return
+                article_id = row["article_id"]
+                progress = json.loads(row["progress_json"] or "{}")
             finally:
                 conn.close()
 
-        if self._is_invalidated(job_id):
-            return
+            locked_profile_id = str(progress.get("textProfileId") or "").strip() or None
+            client = self.get_client(profile_id=locked_profile_id)
+            model_name = client.profile.model
+            current_stage = str(progress.get("stage") or "translate")
 
-        # ---------------- Stage 2: Full-Article Planning ----------------
-        if not progress.get("planDone"):
-            progress["stage"] = "plan"
+            self.pipeline_logger.log(
+                "job_start",
+                job_id=job_id,
+                article_id=article_id,
+                stage=current_stage,
+                profile_id=client.profile.id,
+                model=model_name,
+                json_mode=client.profile.json_mode,
+                status="running",
+            )
+            progress["stageNotice"] = ""
             self._save_progress(job_id, progress, status_val="running")
-            try:
-                planned_cards = self._run_full_plan_and_attach_groups(
-                    client=client,
+
+            # ---------------- Stage 1: Concurrent Section Refine & Translate ----------------
+            pending_chunks = [ch for ch in (progress.get("chunks") or []) if ch["status"] != "done"]
+            if pending_chunks:
+                current_stage = "translate"
+                progress["stage"] = "translate"
+                progress["stageNotice"] = ""
+                self._save_progress(job_id, progress, status_val="running")
+                stage_started = time.perf_counter()
+                self.pipeline_logger.log(
+                    "stage_start",
                     job_id=job_id,
                     article_id=article_id,
-                    progress=progress,
+                    stage="translate",
+                    profile_id=client.profile.id,
+                    model=model_name,
                 )
-            except (AIError, AIValidationError) as exc:
+
+                def process_one_chunk(ch: dict[str, Any]) -> tuple[str, bool, str, list[str]]:
+                    if self._is_invalidated(job_id):
+                        return ch["chunkId"], False, "任务已失效", []
+                    try:
+                        refined = self._refine_items_recursive(
+                            client=client,
+                            chunk_id=ch["chunkId"],
+                            items=ch["items"],
+                            is_first_chunk=bool(ch.get("isFirstChunk")),
+                            outline=progress.get("outline") or [],
+                            title_zh=progress.get("baselineTitle") or "",
+                            job_id=job_id,
+                            article_id=article_id,
+                        )
+                        refined_blocks, prose_notes, prose_warns = self._run_prose_check_and_single_fix(
+                            client=client,
+                            orig_items=ch["items"],
+                            refined_blocks=refined.get("blocks") or [],
+                            job_id=job_id,
+                            article_id=article_id,
+                            chunk_id=ch["chunkId"],
+                        )
+                        refined["blocks"] = refined_blocks
+                        ok = self._write_back_chunk(
+                            job_id=job_id,
+                            article_id=article_id,
+                            chunk=ch,
+                            refined=refined,
+                            prose_notes=prose_notes,
+                            baseline_zh=progress.get("baselineZh") or {},
+                            baseline_title=progress.get("baselineTitle") or "",
+                        )
+                        if not ok:
+                            return ch["chunkId"], False, "任务已失效", []
+                        return ch["chunkId"], True, "", list(refined.get("warnings") or []) + prose_warns
+                    except (AIError, AIValidationError) as exc:
+                        self.pipeline_logger.log(
+                            "unit_failed",
+                            job_id=job_id,
+                            article_id=article_id,
+                            stage="translate",
+                            unit_id=ch["chunkId"],
+                            model=model_name,
+                            error_code=getattr(exc, "code", "AI_VALIDATION_ERROR"),
+                            error_type=type(exc).__name__,
+                            validation_field=getattr(exc, "field", ""),
+                        )
+                        return ch["chunkId"], False, str(exc), []
+                    except Exception as exc:
+                        self.pipeline_logger.log(
+                            "unit_unexpected_error",
+                            job_id=job_id,
+                            article_id=article_id,
+                            stage="translate",
+                            unit_id=ch["chunkId"],
+                            model=model_name,
+                            error_code="UNEXPECTED_ERROR",
+                            error_type=type(exc).__name__,
+                        )
+                        return ch["chunkId"], False, f"章节处理出现意外异常，请重试（任务号 {job_id}）。", []
+
+                with ThreadPoolExecutor(max_workers=3) as pool:
+                    futures = [pool.submit(process_one_chunk, ch) for ch in pending_chunks]
+                    for fut in as_completed(futures):
+                        cid, ok, err, warns = fut.result()
+                        for ch in progress["chunks"]:
+                            if ch["chunkId"] == cid:
+                                ch["status"] = "done" if ok else "failed"
+                                ch["error"] = "" if ok else err
+                        progress["warnings"].extend(warns)
+                        self._save_progress(job_id, progress, status_val="running")
+
+                if self._is_invalidated(job_id):
+                    self.pipeline_logger.log(
+                        "job_end",
+                        job_id=job_id,
+                        article_id=article_id,
+                        stage="translate",
+                        model=model_name,
+                        status="invalidated",
+                        duration_ms=int((time.perf_counter() - job_started) * 1000),
+                    )
+                    return
+                if any(ch["status"] != "done" for ch in progress["chunks"]):
+                    self.pipeline_logger.log(
+                        "stage_end",
+                        job_id=job_id,
+                        article_id=article_id,
+                        stage="translate",
+                        model=model_name,
+                        status="partial_failed",
+                        error_code="SECTION_FAILED",
+                        duration_ms=int((time.perf_counter() - stage_started) * 1000),
+                    )
+                    self._save_progress(
+                        job_id,
+                        progress,
+                        status_val="partial_failed",
+                        error_code="SECTION_FAILED",
+                        error_message="部分章节整理或补译失败，已完成章节已保留，请仅重试问题章节。",
+                    )
+                    return
+
+                # 全部章节就绪后，执行全文中文文风复检（捕获跨段重复与句长信号，非阻断）
+                conn = self.db.connect()
+                try:
+                    bundle = load_article_bundle(conn, article_id)
+                    doc_nodes = bundle["article"]["document"].get("content") or []
+                    all_zh = []
+                    for idx, n in enumerate(doc_nodes):
+                        if n.get("type") in {"bilingualHeading", "bilingualPair"}:
+                            zh_md, _ = _extract_node_zh_en(n)
+                            if zh_md:
+                                all_zh.append((_node_stable_id(n, idx), zh_md))
+                    full_report = check_chinese_nodes(all_zh)
+                    progress["fullProseWarnings"] = [w.message for w in full_report.soft_issues[:8]]
+                except ProseCheckError as exc:
+                    progress["warnings"].append(f"全文文风复检异常：{exc}")
+                finally:
+                    conn.close()
+
+                self.pipeline_logger.log(
+                    "stage_end",
+                    job_id=job_id,
+                    article_id=article_id,
+                    stage="translate",
+                    model=model_name,
+                    status="ok",
+                    duration_ms=int((time.perf_counter() - stage_started) * 1000),
+                )
+
+            if self._is_invalidated(job_id):
+                return
+
+            # ---------------- Stage 2: Full-Article Planning ----------------
+            if not progress.get("planDone"):
+                current_stage = "plan"
+                progress["stage"] = "plan"
+                progress["stageNotice"] = ""
+                self._save_progress(job_id, progress, status_val="running")
+                stage_started = time.perf_counter()
+                self.pipeline_logger.log(
+                    "stage_start",
+                    job_id=job_id,
+                    article_id=article_id,
+                    stage="plan",
+                    profile_id=client.profile.id,
+                    model=model_name,
+                )
+                try:
+                    planned_cards = self._run_full_plan_and_attach_groups(
+                        client=client,
+                        job_id=job_id,
+                        article_id=article_id,
+                        progress=progress,
+                    )
+                except (AIError, AIValidationError) as exc:
+                    progress["stageNotice"] = ""
+                    self.pipeline_logger.log(
+                        "stage_end",
+                        job_id=job_id,
+                        article_id=article_id,
+                        stage="plan",
+                        model=model_name,
+                        status="partial_failed",
+                        error_code="PLAN_FAILED",
+                        error_type=type(exc).__name__,
+                        validation_field=getattr(exc, "field", ""),
+                        duration_ms=int((time.perf_counter() - stage_started) * 1000),
+                    )
+                    self._save_progress(
+                        job_id,
+                        progress,
+                        status_val="partial_failed",
+                        error_code="PLAN_FAILED",
+                        error_message=f"全文结构规划失败：{exc}",
+                    )
+                    return
+
+                progress["stageNotice"] = ""
+                progress["planDone"] = True
+                progress["cards"] = {
+                    ct["cardId"]: {
+                        "cardId": ct["cardId"],
+                        "groupId": ct["groupId"],
+                        "isCover": ct["isCover"],
+                        "cardType": ct["cardType"],
+                        "goal": ct["goal"],
+                        "roles": ct["roles"],
+                        "copy": ct["copy"],
+                        "sourceText": ct["sourceText"],
+                        "chapter": ct.get("chapter"),
+                        "after": ct.get("after", []),
+                        "status": "pending",
+                        "error": "",
+                    }
+                    for ct in planned_cards
+                }
+                self._save_progress(job_id, progress, status_val="running")
+                self.pipeline_logger.log(
+                    "stage_end",
+                    job_id=job_id,
+                    article_id=article_id,
+                    stage="plan",
+                    model=model_name,
+                    status="ok",
+                    duration_ms=int((time.perf_counter() - stage_started) * 1000),
+                )
+
+            if self._is_invalidated(job_id):
+                return
+
+            # ---------------- Stage 3: Parallel Per-Card Prompt Generation ----------------
+            current_stage = "cards"
+            progress["stage"] = "cards"
+            progress["stageNotice"] = ""
+            self._save_progress(job_id, progress, status_val="running")
+            stage_started = time.perf_counter()
+            self.pipeline_logger.log(
+                "stage_start",
+                job_id=job_id,
+                article_id=article_id,
+                stage="cards",
+                profile_id=client.profile.id,
+                model=model_name,
+            )
+            ip_rules = load_ip_rules_summary()
+            avail_refs = available_ip_refs()
+
+            conn = self.db.connect()
+            try:
+                arow = conn.execute("SELECT title FROM articles WHERE id = ?", (article_id,)).fetchone()
+                article_title = arow["title"] if arow else ""
+            finally:
+                conn.close()
+
+            # 循环处理待生成卡片（含受限次数的 splitNeeded 拆卡重生成）
+            while True:
+                pending_cards = [c for c in (progress.get("cards") or {}).values() if c.get("status") != "done"]
+                if not pending_cards or self._is_invalidated(job_id):
+                    break
+
+                newly_split_any = False
+
+                def gen_card(ct: dict[str, Any]) -> tuple[str, dict[str, Any] | None, str]:
+                    if self._is_invalidated(job_id):
+                        return ct["cardId"], None, "任务已失效"
+                    try:
+                        res = self._generate_single_card_prompt(
+                            client=client,
+                            card_task=ct,
+                            article_title=article_title,
+                            ip_rules=ip_rules,
+                            avail_refs=avail_refs,
+                            job_id=job_id,
+                            article_id=article_id,
+                        )
+                        return ct["cardId"], res, ""
+                    except (AIError, AIValidationError) as exc:
+                        self.pipeline_logger.log(
+                            "unit_failed",
+                            job_id=job_id,
+                            article_id=article_id,
+                            stage="cards",
+                            unit_id=ct["cardId"],
+                            model=model_name,
+                            error_code=getattr(exc, "code", "AI_VALIDATION_ERROR"),
+                            error_type=type(exc).__name__,
+                            validation_field=getattr(exc, "field", ""),
+                        )
+                        return ct["cardId"], None, str(exc)
+                    except Exception as exc:
+                        self.pipeline_logger.log(
+                            "unit_unexpected_error",
+                            job_id=job_id,
+                            article_id=article_id,
+                            stage="cards",
+                            unit_id=ct["cardId"],
+                            model=model_name,
+                            error_code="UNEXPECTED_ERROR",
+                            error_type=type(exc).__name__,
+                        )
+                        return ct["cardId"], None, f"卡片提示词生成出现意外异常，请重试（任务号 {job_id}）。"
+
+                with ThreadPoolExecutor(max_workers=3) as pool:
+                    futs = [pool.submit(gen_card, ct) for ct in pending_cards]
+                    for fut in as_completed(futs):
+                        cid, res, err = fut.result()
+                        if self._is_invalidated(job_id):
+                            return
+                        cmeta = progress["cards"].get(cid)
+                        if not cmeta:
+                            continue
+                        if res is None:
+                            cmeta["status"] = "failed"
+                            cmeta["error"] = err
+                            with self.db.transaction() as conn:
+                                conn.execute(
+                                    "UPDATE cards SET state = 'failed', updated_at = ? WHERE id = ?",
+                                    (utc_now(), cid),
+                                )
+                            self._save_progress(job_id, progress, status_val="running")
+                            continue
+
+                        # 检查是否因双语容量超限请求拆图
+                        gid = cmeta.get("groupId")
+                        if res.get("splitNeeded") and gid and not cmeta.get("isCover"):
+                            splits_map = progress.setdefault("groupSplits", {})
+                            used_splits = int(splits_map.get(gid, 0))
+                            if used_splits < MAX_SPLIT_RETRIES:
+                                splits_map[gid] = used_splits + 1
+                                split_tasks = self._split_card_in_group(
+                                    article_id, gid, cid, str(res.get("splitReason") or "双语文案超量")
+                                )
+                                for st in split_tasks:
+                                    progress["cards"][st["cardId"]] = {
+                                        **st,
+                                        "chapter": cmeta.get("chapter"),
+                                        "status": "pending",
+                                        "error": "",
+                                    }
+                                newly_split_any = True
+                                self._save_progress(job_id, progress, status_val="running")
+                                continue
+                            else:
+                                progress["warnings"].append(
+                                    f"图组 {gid} 拆图次数已达上限（{MAX_SPLIT_RETRIES} 次），已保留当前提示词供人工精简。"
+                                )
+
+                        # 对生成出的中文图注与图中中文文案执行 check_prose 检查（不阻塞落库，违规写入 warnings 提示作者）
+                        card_zh_items: list[tuple[str, str]] = []
+                        if res.get("captionZh"):
+                            card_zh_items.append((f"{cid}:caption", str(res["captionZh"])))
+                        for idx_cp, pair in enumerate(res.get("copy") or []):
+                            if isinstance(pair, list) and pair and isinstance(pair[0], str) and pair[0].strip():
+                                card_zh_items.append((f"{cid}:copy_{idx_cp}", pair[0].strip()))
+                        if card_zh_items:
+                            try:
+                                card_prose = check_chinese_nodes(card_zh_items)
+                                for hi in card_prose.hard_issues:
+                                    progress["warnings"].append(f"卡片 {cid[-4:]} 中文图注/对白文风提醒：{hi.message}")
+                            except ProseCheckError as exc:
+                                progress["warnings"].append(f"卡片 {cid[-4:]} 文风检查异常：{exc}")
+
+                        # 写回卡片完整提示词（仅更新 cards 表，不无故递增 articles.revision 以免与作者正在编辑的正文产生假冲突）
+                        with self.db.transaction() as conn:
+                            if conn.execute("SELECT invalidated FROM jobs WHERE id = ?", (job_id,)).fetchone()["invalidated"]:
+                                return
+                            final_ref_ids = [r for r in (res.get("refIds") or []) if r in IP_ASSET_WHITELIST]
+                            if not final_ref_ids and cmeta.get("roles"):
+                                final_ref_ids = [r for r in cmeta["roles"] if r in IP_ASSET_WHITELIST]
+                            final_ratio = "2.35:1" if cmeta.get("isCover") else (res.get("ratio") or "2:3")
+                            conn.execute(
+                                """
+                                UPDATE cards
+                                SET summary = ?, caption_zh = ?, caption_en = ?, ratio = ?,
+                                    ref_ids_json = ?, copy_json = ?, prompt = ?,
+                                    state = CASE WHEN state = 'failed' THEN 'pending' ELSE state END,
+                                    updated_at = ?
+                                WHERE id = ?
+                                """,
+                                (
+                                    res.get("summary") or cmeta.get("goal", ""),
+                                    res.get("captionZh") or "",
+                                    res.get("captionEn") or "",
+                                    final_ratio,
+                                    json.dumps(final_ref_ids, ensure_ascii=False),
+                                    json.dumps(res.get("copy") or [], ensure_ascii=False),
+                                    res.get("prompt") or "",
+                                    utc_now(),
+                                    cid,
+                                ),
+                            )
+                            conn.execute(
+                                "UPDATE articles SET updated_at = ? WHERE id = ?",
+                                (utc_now(), article_id),
+                            )
+                        cmeta["status"] = "done"
+                        cmeta["error"] = ""
+                        progress["warnings"].extend(res.get("warnings") or [])
+                        self._save_progress(job_id, progress, status_val="running")
+
+                if not newly_split_any:
+                    break
+
+            if self._is_invalidated(job_id):
+                return
+
+            any_card_failed = any(c.get("status") != "done" for c in (progress.get("cards") or {}).values())
+            if any_card_failed:
+                self.pipeline_logger.log(
+                    "stage_end",
+                    job_id=job_id,
+                    article_id=article_id,
+                    stage="cards",
+                    model=model_name,
+                    status="partial_failed",
+                    error_code="CARD_PROMPT_FAILED",
+                    duration_ms=int((time.perf_counter() - stage_started) * 1000),
+                )
                 self._save_progress(
                     job_id,
                     progress,
                     status_val="partial_failed",
-                    error_code="PLAN_FAILED",
-                    error_message=f"全文结构规划失败：{exc}",
+                    error_code="CARD_PROMPT_FAILED",
+                    error_message="部分卡片提示词生成失败，可单独重试失败卡片。",
                 )
-                return
-
-            progress["planDone"] = True
-            progress["cards"] = {
-                ct["cardId"]: {
-                    "cardId": ct["cardId"],
-                    "groupId": ct["groupId"],
-                    "isCover": ct["isCover"],
-                    "cardType": ct["cardType"],
-                    "goal": ct["goal"],
-                    "roles": ct["roles"],
-                    "copy": ct["copy"],
-                    "sourceText": ct["sourceText"],
-                    "chapter": ct.get("chapter"),
-                    "after": ct.get("after", []),
-                    "status": "pending",
-                    "error": "",
-                }
-                for ct in planned_cards
-            }
-            self._save_progress(job_id, progress, status_val="running")
-
-        if self._is_invalidated(job_id):
-            return
-
-        # ---------------- Stage 3: Parallel Per-Card Prompt Generation ----------------
-        progress["stage"] = "cards"
-        self._save_progress(job_id, progress, status_val="running")
-        ip_rules = load_ip_rules_summary()
-        avail_refs = available_ip_refs()
-
-        conn = self.db.connect()
-        try:
-            arow = conn.execute("SELECT title FROM articles WHERE id = ?", (article_id,)).fetchone()
-            article_title = arow["title"] if arow else ""
-        finally:
-            conn.close()
-
-        # 循环处理待生成卡片（含受限次数的 splitNeeded 拆卡重生成）
-        while True:
-            pending_cards = [c for c in (progress.get("cards") or {}).values() if c.get("status") != "done"]
-            if not pending_cards or self._is_invalidated(job_id):
-                break
-
-            newly_split_any = False
-
-            def gen_card(ct: dict[str, Any]) -> tuple[str, dict[str, Any] | None, str]:
-                if self._is_invalidated(job_id):
-                    return ct["cardId"], None, "任务已失效"
-                try:
-                    res = self._generate_single_card_prompt(
-                        client=client,
-                        card_task=ct,
-                        article_title=article_title,
-                        ip_rules=ip_rules,
-                        avail_refs=avail_refs,
-                    )
-                    return ct["cardId"], res, ""
-                except (AIError, AIValidationError) as exc:
-                    return ct["cardId"], None, str(exc)
-
-            with ThreadPoolExecutor(max_workers=3) as pool:
-                futs = [pool.submit(gen_card, ct) for ct in pending_cards]
-                for fut in as_completed(futs):
-                    cid, res, err = fut.result()
-                    if self._is_invalidated(job_id):
-                        return
-                    cmeta = progress["cards"].get(cid)
-                    if not cmeta:
-                        continue
-                    if res is None:
-                        cmeta["status"] = "failed"
-                        cmeta["error"] = err
-                        with self.db.transaction() as conn:
-                            conn.execute(
-                                "UPDATE cards SET state = 'failed', updated_at = ? WHERE id = ?",
-                                (utc_now(), cid),
-                            )
-                        self._save_progress(job_id, progress, status_val="running")
-                        continue
-
-                    # 检查是否因双语容量超限请求拆图
-                    gid = cmeta.get("groupId")
-                    if res.get("splitNeeded") and gid and not cmeta.get("isCover"):
-                        splits_map = progress.setdefault("groupSplits", {})
-                        used_splits = int(splits_map.get(gid, 0))
-                        if used_splits < MAX_SPLIT_RETRIES:
-                            splits_map[gid] = used_splits + 1
-                            split_tasks = self._split_card_in_group(
-                                article_id, gid, cid, str(res.get("splitReason") or "双语文案超量")
-                            )
-                            for st in split_tasks:
-                                progress["cards"][st["cardId"]] = {
-                                    **st,
-                                    "chapter": cmeta.get("chapter"),
-                                    "status": "pending",
-                                    "error": "",
-                                }
-                            newly_split_any = True
-                            self._save_progress(job_id, progress, status_val="running")
-                            continue
-                        else:
-                            progress["warnings"].append(
-                                f"图组 {gid} 拆图次数已达上限（{MAX_SPLIT_RETRIES} 次），已保留当前提示词供人工精简。"
-                            )
-
-                    # 对生成出的中文图注与图中中文文案执行 check_prose 检查（不阻塞落库，违规写入 warnings 提示作者）
-                    card_zh_items: list[tuple[str, str]] = []
-                    if res.get("captionZh"):
-                        card_zh_items.append((f"{cid}:caption", str(res["captionZh"])))
-                    for idx_cp, pair in enumerate(res.get("copy") or []):
-                        if isinstance(pair, list) and pair and isinstance(pair[0], str) and pair[0].strip():
-                            card_zh_items.append((f"{cid}:copy_{idx_cp}", pair[0].strip()))
-                    if card_zh_items:
-                        try:
-                            card_prose = check_chinese_nodes(card_zh_items)
-                            for hi in card_prose.hard_issues:
-                                progress["warnings"].append(f"卡片 {cid[-4:]} 中文图注/对白文风提醒：{hi.message}")
-                        except ProseCheckError as exc:
-                            progress["warnings"].append(f"卡片 {cid[-4:]} 文风检查异常：{exc}")
-
-                    # 写回卡片完整提示词（仅更新 cards 表，不无故递增 articles.revision 以免与作者正在编辑的正文产生假冲突）
-                    with self.db.transaction() as conn:
-                        if conn.execute("SELECT invalidated FROM jobs WHERE id = ?", (job_id,)).fetchone()["invalidated"]:
-                            return
-                        final_ref_ids = [r for r in (res.get("refIds") or []) if r in IP_ASSET_WHITELIST]
-                        if not final_ref_ids and cmeta.get("roles"):
-                            final_ref_ids = [r for r in cmeta["roles"] if r in IP_ASSET_WHITELIST]
-                        final_ratio = "2.35:1" if cmeta.get("isCover") else (res.get("ratio") or "2:3")
-                        conn.execute(
-                            """
-                            UPDATE cards
-                            SET summary = ?, caption_zh = ?, caption_en = ?, ratio = ?,
-                                ref_ids_json = ?, copy_json = ?, prompt = ?,
-                                state = CASE WHEN state = 'failed' THEN 'pending' ELSE state END,
-                                updated_at = ?
-                            WHERE id = ?
-                            """,
-                            (
-                                res.get("summary") or cmeta.get("goal", ""),
-                                res.get("captionZh") or "",
-                                res.get("captionEn") or "",
-                                final_ratio,
-                                json.dumps(final_ref_ids, ensure_ascii=False),
-                                json.dumps(res.get("copy") or [], ensure_ascii=False),
-                                res.get("prompt") or "",
-                                utc_now(),
-                                cid,
-                            ),
-                        )
-                        conn.execute(
-                            "UPDATE articles SET updated_at = ? WHERE id = ?",
-                            (utc_now(), article_id),
-                        )
-                    cmeta["status"] = "done"
-                    cmeta["error"] = ""
-                    progress["warnings"].extend(res.get("warnings") or [])
-                    self._save_progress(job_id, progress, status_val="running")
-
-            if not newly_split_any:
-                break
-
-        if self._is_invalidated(job_id):
-            return
-
-        any_card_failed = any(c.get("status") != "done" for c in (progress.get("cards") or {}).values())
-        if any_card_failed:
-            self._save_progress(
+            else:
+                self.pipeline_logger.log(
+                    "stage_end",
+                    job_id=job_id,
+                    article_id=article_id,
+                    stage="cards",
+                    model=model_name,
+                    status="ok",
+                    duration_ms=int((time.perf_counter() - stage_started) * 1000),
+                )
+                progress["stage"] = "done"
+                progress["stageNotice"] = ""
+                self._save_progress(job_id, progress, status_val="completed")
+                self.pipeline_logger.log(
+                    "job_end",
+                    job_id=job_id,
+                    article_id=article_id,
+                    stage="done",
+                    model=model_name,
+                    status="completed",
+                    duration_ms=int((time.perf_counter() - job_started) * 1000),
+                )
+        except Exception as exc:
+            self._mark_unexpected_failure(
                 job_id,
-                progress,
-                status_val="partial_failed",
-                error_code="CARD_PROMPT_FAILED",
-                error_message="部分卡片提示词生成失败，可单独重试失败卡片。",
+                article_id=article_id,
+                stage=current_stage,
+                model=model_name,
+                exc=exc,
             )
-        else:
-            progress["stage"] = "done"
-            self._save_progress(job_id, progress, status_val="completed")
 
     # ------------------------------------------------------------------
     # Real Single-Card Revision (POST /api/cards/{id}/suggest)

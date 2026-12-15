@@ -67,15 +67,32 @@ def issue_session_cookie(
     )
 
 
+def is_unified_passcode(settings: Settings) -> bool:
+    """团队口令与管理员口令相同时，视为内部统一口令模式：登录一次即可访问工作台与后台。"""
+    return bool(
+        settings.team_passcode
+        and settings.admin_passcode
+        and hmac.compare_digest(settings.team_passcode, settings.admin_passcode)
+    )
+
+
 def verify_team_access(request: Request, settings: Settings) -> None:
     if not settings.require_team_auth:
         return
     cookie_token = request.cookies.get(TEAM_COOKIE)
     if _verify_token(settings.session_secret, cookie_token, "team"):
         return
+    if is_unified_passcode(settings) and _verify_token(
+        settings.session_secret, request.cookies.get(ADMIN_COOKIE), "admin"
+    ):
+        return
     header_code = request.headers.get("X-Team-Passcode", "")
     if settings.team_passcode and hmac.compare_digest(header_code, settings.team_passcode):
         return
+    if is_unified_passcode(settings):
+        admin_header = request.headers.get("X-Admin-Passcode", "")
+        if admin_header and hmac.compare_digest(admin_header, settings.admin_passcode):
+            return
     raise HTTPException(
         status_code=status.HTTP_401_UNAUTHORIZED,
         detail={"code": "TEAM_AUTH_REQUIRED", "message": "请输入团队访问口令"},
@@ -94,9 +111,17 @@ def verify_admin_access(request: Request, settings: Settings) -> None:
     cookie_token = request.cookies.get(ADMIN_COOKIE)
     if _verify_token(settings.session_secret, cookie_token, "admin"):
         return
+    if is_unified_passcode(settings) and _verify_token(
+        settings.session_secret, request.cookies.get(TEAM_COOKIE), "team"
+    ):
+        return
     header_code = request.headers.get("X-Admin-Passcode", "")
     if header_code and hmac.compare_digest(header_code, settings.admin_passcode):
         return
+    if is_unified_passcode(settings):
+        team_header = request.headers.get("X-Team-Passcode", "")
+        if team_header and hmac.compare_digest(team_header, settings.team_passcode):
+            return
     raise HTTPException(
         status_code=status.HTTP_403_FORBIDDEN,
         detail={"code": "ADMIN_AUTH_REQUIRED", "message": "需要管理员鉴权"},

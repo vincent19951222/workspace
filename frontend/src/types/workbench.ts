@@ -296,6 +296,7 @@ export interface JobStatusResponse {
   status: "queued" | "running" | "completed" | "partial_failed" | "cancelled";
   invalidated: boolean;
   stage: "translate" | "plan" | "cards" | "done";
+  stageNotice?: string;
   sectionsDone: number;
   sectionsTotal: number;
   promptsDone: number;
