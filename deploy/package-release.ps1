@@ -72,6 +72,9 @@ try {
 
     Copy-Item (Join-Path $WorkbenchRoot ".env.example") (Join-Path $StageApp ".env.example") -Force
     Copy-Item (Join-Path $WorkbenchRoot "README.md") (Join-Path $StageApp "README.md") -Force
+    foreach ($bat in @("START-8081.bat", "INSTALL-SERVICE-8081.bat", "UNINSTALL-SERVICE.bat")) {
+        Copy-Item (Join-Path $WorkbenchRoot $bat) (Join-Path $StageApp $bat) -Force
+    }
 
     Copy-CleanTree -Source (Join-Path $WorkbenchRoot "assets") -Dest (Join-Path $StageApp "assets") -ExcludeDirs @()
     Copy-CleanTree -Source (Join-Path $WorkbenchRoot "deploy") -Dest (Join-Path $StageApp "deploy") -ExcludeDirs @()
@@ -88,6 +91,9 @@ try {
     Write-Host "[3/4] 校验关键运行文件完整性..." -ForegroundColor Cyan
     $requiredRelPaths = @(
         ".env.example",
+        "START-8081.bat",
+        "INSTALL-SERVICE-8081.bat",
+        "UNINSTALL-SERVICE.bat",
         "backend\pyproject.toml",
         "backend\app\main.py",
         "backend\app\wechat_config_service.py",

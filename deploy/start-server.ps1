@@ -1,22 +1,24 @@
 ﻿<#
 .SYNOPSIS
-  在 Windows / Windows Server 上启动「瑞见 HIT 图文工作台」（单端口托管前后端）。
-.EXAMPLE
-  # 首次初始化虚拟环境并启动（监听局域网/公网 8000 端口）
-  .\deploy\start-server.ps1 -Setup -BindHost 0.0.0.0 -Port 8000
-
-  # 配合 Caddy/Nginx 本机反代时，仅监听 127.0.0.1
-  .\deploy\start-server.ps1 -BindHost 127.0.0.1 -Port 8000
+  一键初始化并启动「瑞见 HIT 图文工作台」（Windows Server 默认监听 0.0.0.0:8081）。
+.DESCRIPTION
+  自动完成：
+  1. 检查 Python 3.11+ 环境
+  2. 首次运行时自动从 .env.example 生成 .env（含随机 SESSION_SECRET，默认口令 mindray，关闭 COOKIE_SECURE 以支持纯 HTTP 端口访问）
+  3. 首次运行时自动创建 backend\.venv 并安装依赖
+  4. 若当前为管理员权限，自动放行 Windows 防火墙对应 TCP 端口
+  5. 以单进程模式（--workers 1）启动服务，并打印局域网/本机访问地址
 #>
 [CmdletBinding()]
 param(
-    [string]$BindHost = "127.0.0.1",
-    [int]$Port = 8000,
+    [string]$BindHost = "0.0.0.0",
+    [int]$Port = 8081,
     [string]$PythonExe = "python",
     [switch]$Setup
 )
 
 $ErrorActionPreference = "Stop"
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
 
 $WorkbenchRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
 $BackendDir = Join-Path $WorkbenchRoot "backend"
@@ -25,29 +27,134 @@ $VenvPython = Join-Path $VenvDir "Scripts\python.exe"
 $UvicornExe = Join-Path $VenvDir "Scripts\uvicorn.exe"
 $DistIndex = Join-Path $WorkbenchRoot "frontend\dist\index.html"
 $EnvFile = Join-Path $WorkbenchRoot ".env"
+$EnvExample = Join-Path $WorkbenchRoot ".env.example"
+
+function Test-IsAdmin {
+    try {
+        $id = [Security.Principal.WindowsIdentity]::GetCurrent()
+        $principal = New-Object Security.Principal.WindowsPrincipal($id)
+        return $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+    } catch {
+        return $false
+    }
+}
+
+function Ensure-FirewallPort {
+    param([int]$TargetPort)
+    $ruleName = "HIT Workbench $TargetPort"
+    try {
+        $existing = Get-NetFirewallRule -DisplayName $ruleName -ErrorAction SilentlyContinue
+        if ($existing) { return }
+        if (Test-IsAdmin) {
+            New-NetFirewallRule -DisplayName $ruleName -Direction Inbound -Protocol TCP -LocalPort $TargetPort -Action Allow | Out-Null
+            Write-Host "[防火墙] 已自动放行入站端口 TCP $TargetPort。" -ForegroundColor Green
+        } else {
+            Write-Warning "当前非管理员窗口，跳过自动配防火墙。若其他电脑无法访问，请右键以管理员身份运行一次本脚本，或放行 TCP $TargetPort。"
+        }
+    } catch {
+        Write-Warning "自动配置防火墙未执行（可手动在防火墙放行 TCP $TargetPort）：$($_.Exception.Message)"
+    }
+}
+
+function Ensure-EnvFile {
+    if (Test-Path $EnvFile) { return }
+    if (-not (Test-Path $EnvExample)) {
+        Write-Warning "未找到 .env.example，跳过自动生成 .env。"
+        return
+    }
+    $bytes = New-Object byte[] 32
+    [Security.Cryptography.RandomNumberGenerator]::Create().GetBytes($bytes)
+    $randSecret = -join ($bytes | ForEach-Object { $_.ToString("x2") })
+
+    $lines = Get-Content -Path $EnvExample -Encoding UTF8
+    $out = foreach ($line in $lines) {
+        if ($line -match '^\s*#\s*WORKBENCH_SESSION_SECRET=') {
+            "WORKBENCH_SESSION_SECRET=$randSecret"
+        } else {
+            $line
+        }
+    }
+    Set-Content -Path $EnvFile -Value $out -Encoding UTF8
+    Write-Host "[初始化] 已自动生成默认配置文件：$EnvFile" -ForegroundColor Yellow
+    Write-Host "         默认统一登录口令：mindray（AI 密钥与公众号 AppID/AppSecret 启动后可直接在网页「后台管理」里填写）" -ForegroundColor Yellow
+}
+
+function Resolve-PythonCommand {
+    param([string]$Preferred)
+    $candidates = @($Preferred, "python", "py")
+    foreach ($cmd in $candidates) {
+        if (-not $cmd) { continue }
+        $found = Get-Command $cmd -ErrorAction SilentlyContinue
+        if (-not $found) { continue }
+        try {
+            $verArgs = if ($cmd -eq "py") { @("-3", "-c", "import sys; print(f'{sys.version_info.major}.{sys.version_info.minor}')") } else { @("-c", "import sys; print(f'{sys.version_info.major}.{sys.version_info.minor}')") }
+            $verStr = (& $found.Source @verArgs 2>$null | Select-Object -First 1).Trim()
+            if ($verStr -match '^(\d+)\.(\d+)$') {
+                $maj = [int]$Matches[1]; $min = [int]$Matches[2]
+                if ($maj -gt 3 -or ($maj -eq 3 -and $min -ge 11)) {
+                    return @{ Exe = $found.Source; IsPyLauncher = ($cmd -eq "py"); Version = $verStr }
+                }
+            }
+        } catch {}
+    }
+    throw "未检测到 Python 3.11+。请先在 Windows Server 安装 Python 3.11 或 3.12（安装时勾选 Add python.exe to PATH），然后重新双击启动。"
+}
+
+Write-Host "============================================================" -ForegroundColor Cyan
+Write-Host "  HIT 扫地僧 · 图文排版工作台 一键启动（端口 $Port）" -ForegroundColor Cyan
+Write-Host "============================================================" -ForegroundColor Cyan
+
+Ensure-EnvFile
 
 if ($Setup -or -not (Test-Path $UvicornExe)) {
-    Write-Host "[1/2] 准备 Python 虚拟环境：$VenvDir" -ForegroundColor Cyan
+    $pyInfo = Resolve-PythonCommand -Preferred $PythonExe
+    Write-Host "[1/2] 检测到 Python $($pyInfo.Version)，准备虚拟环境：$VenvDir" -ForegroundColor Cyan
     if (-not (Test-Path $VenvPython)) {
-        & $PythonExe -m venv $VenvDir
-        if ($LASTEXITCODE -ne 0) { throw "创建 venv 失败，请确认已安装 Python 3.11+。" }
+        if ($pyInfo.IsPyLauncher) {
+            & $pyInfo.Exe -3 -m venv $VenvDir
+        } else {
+            & $pyInfo.Exe -m venv $VenvDir
+        }
+        if ($LASTEXITCODE -ne 0) { throw "创建 Python 虚拟环境失败。" }
     }
-    Write-Host "[2/2] 安装后端依赖..." -ForegroundColor Cyan
+    Write-Host "[2/2] 首次安装后端依赖（需要联网或已配好公司内网 pip 源）..." -ForegroundColor Cyan
     & $VenvPython -m pip install --upgrade pip
     & $VenvPython -m pip install $BackendDir
-    if ($LASTEXITCODE -ne 0) { throw "pip install 失败。" }
+    if ($LASTEXITCODE -ne 0) { throw "安装 Python 依赖失败，请检查网络连接或 pip 源配置。" }
 }
 
 if (-not (Test-Path $DistIndex)) {
-    Write-Warning "未检测到 frontend\dist\index.html，页面将无法直接访问。请先在开发机运行 npm run build 并复制 frontend\dist。"
+    Write-Warning "未检测到 frontend\dist\index.html，网页将无法打开。请确认使用的是完整发布包。"
 }
 
-if (-not (Test-Path $EnvFile)) {
-    Write-Warning "未检测到 $EnvFile，将仅使用系统环境变量或默认值。建议复制 .env.example 为 .env 并配置口令与密钥。"
+Ensure-FirewallPort -TargetPort $Port
+
+# 检查端口占用
+$inUse = Get-NetTCPConnection -LocalPort $Port -State Listen -ErrorAction SilentlyContinue
+if ($inUse) {
+    $procId = ($inUse | Select-Object -First 1).OwningProcess
+    $procName = (Get-Process -Id $procId -ErrorAction SilentlyContinue).ProcessName
+    throw "端口 $Port 已被占用（进程：$procName，PID=$procId）。请先停止占用进程，或更换其他端口启动。"
 }
+
+# 打印本机访问地址，方便直接复制打开
+$ips = @()
+try {
+    $ips = Get-NetIPAddress -AddressFamily IPv4 -ErrorAction SilentlyContinue |
+        Where-Object { $_.IPAddress -notlike '127.*' -and $_.IPAddress -notlike '169.254.*' } |
+        Select-Object -ExpandProperty IPAddress -Unique
+} catch {}
+
+Write-Host ""
+Write-Host "服务即将启动（关闭此窗口即停止服务；长期后台运行请右键管理员运行 INSTALL-SERVICE-8081.bat）：" -ForegroundColor Green
+Write-Host "  本机访问：http://127.0.0.1:$Port" -ForegroundColor Green
+foreach ($ip in $ips) {
+    Write-Host "  局域网/服务器访问：http://$($ip):$Port" -ForegroundColor Green
+}
+Write-Host "  默认统一口令：mindray（可在 .env 中修改 WORKBENCH_TEAM_PASSCODE）" -ForegroundColor Gray
+Write-Host ""
 
 # 严格单 worker：SQLite (WAL) 与后台 AI/生图线程池依赖单进程协调
-Write-Host "启动 HIT 图文工作台：http://$($BindHost):$Port （单进程模式）" -ForegroundColor Green
 Set-Location $WorkbenchRoot
 & $UvicornExe app.main:app --app-dir $BackendDir --host $BindHost --port $Port --workers 1 --proxy-headers --forwarded-allow-ips="127.0.0.1"
 exit $LASTEXITCODE
