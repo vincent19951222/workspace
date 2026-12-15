@@ -15,6 +15,8 @@ const fileNotice = ref("");
 const dragOver = ref(false);
 const inputFocused = ref(false);
 const submitting = ref(false);
+const deleteTarget = ref<ArticleSummary | null>(null);
+const deleting = ref(false);
 const rawInputEl = ref<HTMLTextAreaElement | null>(null);
 
 const IDLE_GREETINGS = [
@@ -189,6 +191,26 @@ function scrollToTeam() {
   document.getElementById("team-section")?.scrollIntoView({ behavior: "smooth" });
 }
 
+function askDeleteArticle(item: ArticleSummary) {
+  deleteTarget.value = item;
+}
+
+async function confirmDeleteArticle() {
+  if (!deleteTarget.value || deleting.value) return;
+  const target = deleteTarget.value;
+  deleting.value = true;
+  try {
+    await api.deleteArticle(target.id);
+    articles.value = articles.value.filter((a) => a.id !== target.id);
+    deleteTarget.value = null;
+    ui.showToast(`已删除稿件「${target.title}」`);
+  } catch (e) {
+    ui.showToast(e instanceof ApiError ? e.message : "删除稿件失败");
+  } finally {
+    deleting.value = false;
+  }
+}
+
 onMounted(fetchList);
 </script>
 
@@ -355,13 +377,49 @@ onMounted(fetchList);
               </em>
             </span>
             <small class="hide-sm" style="color: var(--muted)">{{ fmtRelative(item.updatedAt) }}</small>
-            <button type="button" class="link" @click="router.push(`/articles/${item.id}`)">
-              继续编辑
-              <AppIcon name="arrow" />
-            </button>
+            <div class="tr-actions">
+              <button type="button" class="link" @click="router.push(`/articles/${item.id}`)">
+                继续编辑
+                <AppIcon name="arrow" />
+              </button>
+              <button
+                type="button"
+                class="icon-btn danger"
+                title="删除这篇稿件"
+                :aria-label="`删除稿件 ${item.title}`"
+                @click="askDeleteArticle(item)"
+              >
+                <AppIcon name="trash" />
+              </button>
+            </div>
           </div>
         </div>
       </section>
+    </div>
+
+    <!-- Delete Article Confirmation Modal -->
+    <div v-if="deleteTarget" class="modal-backdrop" @click.self="!deleting && (deleteTarget = null)">
+      <div class="modal-panel" role="dialog" aria-label="确认删除稿件" style="max-width: 420px">
+        <div class="row modal-title-row">
+          <h2>确认删除这篇稿件？</h2>
+          <i class="spacer" />
+          <button type="button" class="close" :disabled="deleting" aria-label="关闭" @click="deleteTarget = null">
+            ×
+          </button>
+        </div>
+        <p style="margin: 0 0 8px; font-size: 14px; color: var(--ink)">
+          <strong>{{ deleteTarget.title || "未命名稿件" }}</strong>
+        </p>
+        <p style="margin: 0 0 18px; font-size: 13px; color: var(--muted); line-height: 1.6">
+          删除后将同步移除该稿件的正文、恢复点和本地配图文件，无法撤销；已经推送到微信公众号草稿箱的内容不受影响。
+        </p>
+        <div class="row" style="justify-content: flex-end; gap: 8px">
+          <button type="button" class="ghost" :disabled="deleting" @click="deleteTarget = null">取消</button>
+          <button type="button" class="error" :disabled="deleting" @click="confirmDeleteArticle">
+            {{ deleting ? "删除中..." : "确认删除" }}
+          </button>
+        </div>
+      </div>
     </div>
   </div>
 </template>

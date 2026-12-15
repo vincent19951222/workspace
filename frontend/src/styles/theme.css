@@ -667,12 +667,28 @@ button.close:hover {
 
 .tr {
   display: grid;
-  grid-template-columns: minmax(220px, 2.5fr) 90px 140px 96px 110px 96px;
+  grid-template-columns: minmax(220px, 2.5fr) 90px 140px 96px 110px 136px;
   align-items: center;
   gap: 12px;
   padding: 12px 16px;
   border-bottom: 1px solid var(--line);
   font-size: var(--text-sm);
+}
+
+.tr-actions {
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 4px;
+}
+
+.icon-btn.danger {
+  color: var(--muted);
+}
+
+.icon-btn.danger:hover:not(:disabled) {
+  background: var(--err-bg);
+  color: var(--err);
 }
 
 .tr:last-child {

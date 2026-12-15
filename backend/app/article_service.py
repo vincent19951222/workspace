@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import re
+import shutil
 import sqlite3
 import uuid
 from datetime import datetime, timezone
@@ -648,6 +649,75 @@ def update_article(
         )
         bundle = load_article_bundle(conn, article_id)
         return format_article_api_response(bundle)
+
+
+def delete_article(
+    db: Database,
+    settings: Settings,
+    article_id: str,
+) -> dict[str, Any]:
+    """安全删除稿件及其关联数据与磁盘图片目录；存在运行中后台任务时拦截。"""
+    with db.transaction() as conn:
+        row = conn.execute("SELECT id, title FROM articles WHERE id = ?", (article_id,)).fetchone()
+        if not row:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail={"code": "ARTICLE_NOT_FOUND", "message": "稿件不存在或已被删除"},
+            )
+
+        active_job = conn.execute(
+            """
+            SELECT id FROM jobs
+            WHERE article_id = ? AND invalidated = 0 AND status IN ('queued', 'running')
+            LIMIT 1
+            """,
+            (article_id,),
+        ).fetchone()
+        if active_job:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail={"code": "ARTICLE_BUSY", "message": "该稿件正在执行 AI 排版任务，请等待任务结束后再删除。"},
+            )
+
+        active_img = conn.execute(
+            """
+            SELECT id FROM image_generations
+            WHERE article_id = ? AND status IN ('queued', 'running')
+            LIMIT 1
+            """,
+            (article_id,),
+        ).fetchone()
+        if active_img:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail={"code": "ARTICLE_BUSY", "message": "该稿件仍有 AI 生图任务进行中，请稍候完成后再删除。"},
+            )
+
+        active_push = conn.execute(
+            """
+            SELECT id FROM pushes
+            WHERE article_id = ? AND status = 'running'
+            LIMIT 1
+            """,
+            (article_id,),
+        ).fetchone()
+        if active_push:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail={"code": "ARTICLE_BUSY", "message": "该稿件正在推送微信草稿箱，请稍候完成后再删除。"},
+            )
+
+        title = str(row["title"] or "")
+        # ON DELETE CASCADE 自动清理 raw_inputs / recovery_snapshots / figure_groups / cards / assets / jobs / pushes / image_generations
+        conn.execute("DELETE FROM articles WHERE id = ?", (article_id,))
+
+    # 数据库事务提交后再清理该稿件专属受控图片目录
+    assets_root = settings.assets_dir.resolve()
+    article_dir = (assets_root / article_id).resolve()
+    if article_dir.is_dir() and article_dir != assets_root and article_dir.is_relative_to(assets_root):
+        shutil.rmtree(article_dir, ignore_errors=True)
+
+    return {"ok": True, "deletedId": article_id, "title": title}
 
 
 def create_figure_group(

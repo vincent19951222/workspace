@@ -87,6 +87,8 @@ export const api = {
   getArticle: (id: string) => request<ArticleDetail>(`/api/articles/${id}`),
   updateArticle: (id: string, body: Record<string, unknown>) =>
     request<ArticleDetail>(`/api/articles/${id}`, { method: "PATCH", body: JSON.stringify(body) }),
+  deleteArticle: (id: string) =>
+    request<{ ok: boolean; deletedId: string; title: string }>(`/api/articles/${id}`, { method: "DELETE" }),
 
   getPreview: (id: string) => request<PreviewResponse>(`/api/articles/${id}/preview`),
   runPreflight: (id: string) =>

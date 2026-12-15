@@ -31,6 +31,7 @@ from .ai_config_service import (
 from .article_service import (
     create_article_from_import,
     create_figure_group,
+    delete_article,
     format_article_api_response,
     get_recovery_history,
     list_articles,
@@ -345,6 +346,10 @@ def create_app(
             snapshot_reason=payload.snapshotReason,
             force_snapshot=payload.forceSnapshot,
         )
+
+    @app.delete("/api/articles/{article_id}", dependencies=[Depends(require_team)])
+    def api_delete_article(article_id: str) -> dict[str, Any]:
+        return delete_article(db, settings, article_id)
 
     # ------------------------------------------------------------------
     # Recovery Snapshots & Restore
