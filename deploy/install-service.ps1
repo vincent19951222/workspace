@@ -76,9 +76,27 @@ if (-not (Test-Path $UvicornExe)) {
         & python -m venv $VenvDir
         if ($LASTEXITCODE -ne 0) { throw "创建 venv 失败，请确认已安装 Python 3.11+ 并加入 PATH。" }
     }
-    & $VenvPython -m pip install --upgrade pip
-    & $VenvPython -m pip install $BackendDir
-    if ($LASTEXITCODE -ne 0) { throw "pip install 失败。" }
+    $reqFile = Join-Path $BackendDir "requirements.txt"
+    $pipTarget = if (Test-Path $reqFile) { @("-r", $reqFile) } else { @("--no-build-isolation", $BackendDir) }
+    $mirrors = @(
+        @{ Name = "清华源"; Url = "https://pypi.tuna.tsinghua.edu.cn/simple"; Host = "pypi.tuna.tsinghua.edu.cn" },
+        @{ Name = "阿里源"; Url = "https://mirrors.aliyun.com/pypi/simple/"; Host = "mirrors.aliyun.com" },
+        @{ Name = "腾讯源"; Url = "https://mirrors.cloud.tencent.com/pypi/simple"; Host = "mirrors.cloud.tencent.com" }
+    )
+    $installed = $false
+    foreach ($m in $mirrors) {
+        Write-Host "  尝试 $($m.Name) ($($m.Url))..." -ForegroundColor Gray
+        & $VenvPython -m pip install --disable-pip-version-check -i $m.Url --trusted-host $m.Host @pipTarget
+        if ($LASTEXITCODE -eq 0) {
+            $installed = $true
+            break
+        }
+        Write-Warning "$($m.Name) 安装失败，自动切换下一个源..."
+    }
+    if (-not $installed) {
+        & $VenvPython -m pip install --disable-pip-version-check @pipTarget
+        if ($LASTEXITCODE -ne 0) { throw "pip install 失败，请检查服务器网络或代理配置。" }
+    }
 }
 
 # 自动放行防火墙端口

@@ -117,10 +117,29 @@ if ($Setup -or -not (Test-Path $UvicornExe)) {
         }
         if ($LASTEXITCODE -ne 0) { throw "创建 Python 虚拟环境失败。" }
     }
-    Write-Host "[2/2] 首次安装后端依赖（需要联网或已配好公司内网 pip 源）..." -ForegroundColor Cyan
-    & $VenvPython -m pip install --upgrade pip
-    & $VenvPython -m pip install $BackendDir
-    if ($LASTEXITCODE -ne 0) { throw "安装 Python 依赖失败，请检查网络连接或 pip 源配置。" }
+    Write-Host "[2/2] 首次安装后端依赖（自动使用国内镜像源，跳过编译步骤）..." -ForegroundColor Cyan
+    $reqFile = Join-Path $BackendDir "requirements.txt"
+    $pipTarget = if (Test-Path $reqFile) { @("-r", $reqFile) } else { @("--no-build-isolation", $BackendDir) }
+    $mirrors = @(
+        @{ Name = "清华源"; Url = "https://pypi.tuna.tsinghua.edu.cn/simple"; Host = "pypi.tuna.tsinghua.edu.cn" },
+        @{ Name = "阿里源"; Url = "https://mirrors.aliyun.com/pypi/simple/"; Host = "mirrors.aliyun.com" },
+        @{ Name = "腾讯源"; Url = "https://mirrors.cloud.tencent.com/pypi/simple"; Host = "mirrors.cloud.tencent.com" }
+    )
+    $installed = $false
+    foreach ($m in $mirrors) {
+        Write-Host "  尝试 $($m.Name) ($($m.Url))..." -ForegroundColor Gray
+        & $VenvPython -m pip install --disable-pip-version-check -i $m.Url --trusted-host $m.Host @pipTarget
+        if ($LASTEXITCODE -eq 0) {
+            $installed = $true
+            break
+        }
+        Write-Warning "$($m.Name) 安装失败，自动切换下一个源..."
+    }
+    if (-not $installed) {
+        Write-Warning "国内镜像源均未成功，尝试默认官方源..."
+        & $VenvPython -m pip install --disable-pip-version-check @pipTarget
+        if ($LASTEXITCODE -ne 0) { throw "安装 Python 依赖失败，请检查服务器网络或代理配置。" }
+    }
 }
 
 if (-not (Test-Path $DistIndex)) {

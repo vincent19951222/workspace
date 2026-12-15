@@ -95,6 +95,7 @@ try {
         "INSTALL-SERVICE-8081.bat",
         "UNINSTALL-SERVICE.bat",
         "backend\pyproject.toml",
+        "backend\requirements.txt",
         "backend\app\main.py",
         "backend\app\wechat_config_service.py",
         "backend\app\jobs\pipeline_logger.py",
