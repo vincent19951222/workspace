@@ -69,14 +69,17 @@ if (-not (Test-Path $EnvFile) -and (Test-Path $EnvExample)) {
     Write-Host "[初始化] 已自动生成 $EnvFile（默认口令 mindray）" -ForegroundColor Yellow
 }
 
-# 若尚未建虚拟环境则自动初始化
-if (-not (Test-Path $UvicornExe)) {
-    Write-Host "[初始化] 首次创建虚拟环境并安装后端依赖..." -ForegroundColor Cyan
+# 若尚未建虚拟环境或依赖清单有变，则自动初始化/增量安装
+$reqFile = Join-Path $BackendDir "requirements.txt"
+$reqStampFile = Join-Path $VenvDir ".requirements.sha256"
+$currentReqHash = if (Test-Path $reqFile) { (Get-FileHash -Path $reqFile -Algorithm SHA256).Hash } else { "" }
+$savedReqHash = if (Test-Path $reqStampFile) { (Get-Content -Path $reqStampFile -Raw -ErrorAction SilentlyContinue).Trim() } else { "" }
+if (-not (Test-Path $UvicornExe) -or ($currentReqHash -and $currentReqHash -ne $savedReqHash)) {
+    Write-Host "[初始化] 创建虚拟环境并安装后端依赖..." -ForegroundColor Cyan
     if (-not (Test-Path $VenvPython)) {
         & python -m venv $VenvDir
         if ($LASTEXITCODE -ne 0) { throw "创建 venv 失败，请确认已安装 Python 3.11+ 并加入 PATH。" }
     }
-    $reqFile = Join-Path $BackendDir "requirements.txt"
     $pipTarget = if (Test-Path $reqFile) { @("-r", $reqFile) } else { @("--no-build-isolation", $BackendDir) }
     $mirrors = @(
         @{ Name = "清华源"; Url = "https://pypi.tuna.tsinghua.edu.cn/simple"; Host = "pypi.tuna.tsinghua.edu.cn" },
@@ -96,6 +99,9 @@ if (-not (Test-Path $UvicornExe)) {
     if (-not $installed) {
         & $VenvPython -m pip install --disable-pip-version-check @pipTarget
         if ($LASTEXITCODE -ne 0) { throw "pip install 失败，请检查服务器网络或代理配置。" }
+    }
+    if ($currentReqHash) {
+        Set-Content -Path $reqStampFile -Value $currentReqHash -Encoding Ascii
     }
 }
 

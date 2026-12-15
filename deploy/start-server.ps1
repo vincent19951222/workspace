@@ -14,7 +14,8 @@ param(
     [string]$BindHost = "0.0.0.0",
     [int]$Port = 9000,
     [string]$PythonExe = "python",
-    [switch]$Setup
+    [switch]$Setup,
+    [switch]$ForceSetup
 )
 
 $ErrorActionPreference = "Stop"
@@ -106,7 +107,13 @@ Write-Host "============================================================" -Foreg
 
 Ensure-EnvFile
 
-if ($Setup -or -not (Test-Path $UvicornExe)) {
+$reqFile = Join-Path $BackendDir "requirements.txt"
+$reqStampFile = Join-Path $VenvDir ".requirements.sha256"
+$currentReqHash = if (Test-Path $reqFile) { (Get-FileHash -Path $reqFile -Algorithm SHA256).Hash } else { "" }
+$savedReqHash = if (Test-Path $reqStampFile) { (Get-Content -Path $reqStampFile -Raw -ErrorAction SilentlyContinue).Trim() } else { "" }
+$needsInstall = $ForceSetup -or (-not (Test-Path $UvicornExe)) -or ($currentReqHash -and $currentReqHash -ne $savedReqHash)
+
+if ($needsInstall) {
     $pyInfo = Resolve-PythonCommand -Preferred $PythonExe
     Write-Host "[1/2] 检测到 Python $($pyInfo.Version)，准备虚拟环境：$VenvDir" -ForegroundColor Cyan
     if (-not (Test-Path $VenvPython)) {
@@ -117,8 +124,7 @@ if ($Setup -or -not (Test-Path $UvicornExe)) {
         }
         if ($LASTEXITCODE -ne 0) { throw "创建 Python 虚拟环境失败。" }
     }
-    Write-Host "[2/2] 首次安装后端依赖（自动使用国内镜像源，跳过编译步骤）..." -ForegroundColor Cyan
-    $reqFile = Join-Path $BackendDir "requirements.txt"
+    Write-Host "[2/2] 安装/更新后端依赖（自动使用国内镜像源，跳过编译步骤）..." -ForegroundColor Cyan
     $pipTarget = if (Test-Path $reqFile) { @("-r", $reqFile) } else { @("--no-build-isolation", $BackendDir) }
     $mirrors = @(
         @{ Name = "清华源"; Url = "https://pypi.tuna.tsinghua.edu.cn/simple"; Host = "pypi.tuna.tsinghua.edu.cn" },
@@ -140,6 +146,11 @@ if ($Setup -or -not (Test-Path $UvicornExe)) {
         & $VenvPython -m pip install --disable-pip-version-check @pipTarget
         if ($LASTEXITCODE -ne 0) { throw "安装 Python 依赖失败，请检查服务器网络或代理配置。" }
     }
+    if ($currentReqHash) {
+        Set-Content -Path $reqStampFile -Value $currentReqHash -Encoding Ascii
+    }
+} else {
+    Write-Host "[依赖] 已复用现有虚拟环境（requirements.txt 无变化，跳过 pip 安装）。" -ForegroundColor DarkGray
 }
 
 if (-not (Test-Path $DistIndex)) {

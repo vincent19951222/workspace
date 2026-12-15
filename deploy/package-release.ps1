@@ -79,7 +79,7 @@ try {
 
     Copy-Item (Join-Path $WorkbenchRoot ".env.example") (Join-Path $StageApp ".env.example") -Force
     Copy-Item (Join-Path $WorkbenchRoot "README.md") (Join-Path $StageApp "README.md") -Force
-    foreach ($bat in @("START-9000.bat", "INSTALL-SERVICE-9000.bat", "UNINSTALL-SERVICE.bat")) {
+    foreach ($bat in @("START-9000.bat", "INSTALL-SERVICE-9000.bat", "UNINSTALL-SERVICE.bat", "UPDATE-FROM-ZIP.bat")) {
         Copy-Item (Join-Path $WorkbenchRoot $bat) (Join-Path $StageApp $bat) -Force
     }
 
@@ -136,6 +136,7 @@ try {
         "START-9000.bat",
         "INSTALL-SERVICE-9000.bat",
         "UNINSTALL-SERVICE.bat",
+        "UPDATE-FROM-ZIP.bat",
         "backend\pyproject.toml",
         "backend\requirements.txt",
         "backend\app\main.py",

@@ -55,4 +55,7 @@
   ```powershell
   powershell.exe -NoProfile -ExecutionPolicy Bypass -File "D:\hit-workbench\deploy\backup-data.ps1" -BackupRoot "D:\hit-workbench-backups" -KeepDays 14
   ```
-- **后续版本升级**：停止 `HITWorkbench` 服务 → 跑一次 `backup-data.ps1` → 用新版 zip 覆盖 `backend\`、`frontend\dist\`、`assets\`、`deploy\` 和 `.bat`（**保留 `D:\hit-workbench-data` 数据目录**）→ 重新启动服务。
+- **后续版本升级（3 秒热更新，不重装依赖！）**：
+  1. 如果开着 `START-9000.bat` 黑框先关掉（如注册了 `HITWorkbench` 开机服务则不用手动关，脚本会自动停和重启）；
+  2. 把新版 zip **直接拖到 `D:\hit-workbench\UPDATE-FROM-ZIP.bat` 图标上松手**（或放同目录双击它）；
+  3. 脚本会自动备份数据库、只覆盖新代码与前端 `dist/`、**原样保留 `.venv` / `.env` / `deploy\nssm.exe` / `D:\hit-workbench-data`**；除非 `requirements.txt` 真的加了新包，否则 **0 秒跳过 `pip install`**，直接双击 `START-9000.bat` 即可秒启新版！
