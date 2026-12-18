@@ -71,10 +71,10 @@ def test_admin_prompts_require_admin_auth(tmp_path: Path, monkeypatch: pytest.Mo
     res = client.get("/api/admin/prompts")
     assert res.status_code == 200
     data = res.json()
-    assert data["totalCount"] == 13
+    assert data["totalCount"] == 14
     assert data["customizedCount"] == 0
     keys = [item["key"] for item in data["items"]]
-    assert keys[:6] == ["system", "section_refine", "prose_fix", "full_plan", "card_prompt", "card_revise"]
+    assert keys[:7] == ["system", "section_refine", "prose_fix", "full_plan", "plan_review", "card_prompt", "card_revise"]
     assert "card_rule_cover" in keys
     assert "card_rule_comic" in keys
 

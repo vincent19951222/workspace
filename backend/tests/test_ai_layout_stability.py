@@ -153,6 +153,7 @@ def test_adaptive_split_limit_passed_to_model_and_validator(tmp_path: Path, monk
                 }
             )
         if "paragraphs" in user_payload:
+            first_pid = user_payload["paragraphs"][0]["id"]
             return _responses_ok(
                 {
                     "articleType": "科普",
@@ -160,21 +161,36 @@ def test_adaptive_split_limit_passed_to_model_and_validator(tmp_path: Path, monk
                     "headings": [],
                     "dividerBeforeIds": [],
                     "signatureId": "manuals",
-                    "ratioReason": "短测试稿",
+                    "ratioReason": "短测试稿，保留主体文字。",
                     "cover": {"type": "cover", "goal": "封面", "roles": ["elder"], "copy": [["标题", "Title"]]},
-                    "groups": [],
+                    "groups": [
+                        {
+                            "sourceIds": [first_pid],
+                            "after": ["", ""],
+                            "cards": [
+                                {
+                                    "type": "info",
+                                    "name": "编码关系",
+                                    "goal": "解释诊断编码与结算的关系",
+                                    "roles": ["robot"],
+                                    "copy": [["诊断编码", "Diagnosis code"]],
+                                }
+                            ],
+                        }
+                    ],
                     "warnings": [],
                 }
             )
+        is_cover = user_payload.get("card", {}).get("type") == "cover"
         return _responses_ok(
             {
-                "summary": "封面图",
-                "captionZh": "封面",
-                "captionEn": "Cover",
-                "ratio": "2.35:1",
-                "refIds": ["elder"],
-                "copy": [["标题", "Title"]],
-                "prompt": "完整封面生图提示词。",
+                "summary": "封面图" if is_cover else "编码关系图",
+                "captionZh": "封面" if is_cover else "编码关系",
+                "captionEn": "Cover" if is_cover else "Coding relationship",
+                "ratio": "2.35:1" if is_cover else "3:2",
+                "refIds": ["elder"] if is_cover else ["robot"],
+                "copy": [["标题", "Title"]] if is_cover else [["诊断编码", "Diagnosis code"]],
+                "prompt": "完整封面生图提示词。" if is_cover else "3:2 横版手绘插画，小机器人指向诊断编码节点。",
                 "splitNeeded": False,
                 "splitReason": "",
                 "warnings": [],

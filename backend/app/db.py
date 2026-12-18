@@ -80,6 +80,7 @@ CREATE TABLE IF NOT EXISTS cards (
     is_cover INTEGER NOT NULL DEFAULT 0,
     card_number INTEGER NOT NULL DEFAULT 0,
     card_type TEXT NOT NULL DEFAULT 'info',
+    visual_mode TEXT,
     name TEXT NOT NULL DEFAULT '',
     summary TEXT NOT NULL DEFAULT '',
     caption_zh TEXT NOT NULL DEFAULT '',
@@ -221,6 +222,9 @@ class Database:
         conn = self.connect()
         try:
             conn.executescript(SCHEMA_SQL)
+            card_cols = {str(r["name"]) for r in conn.execute("PRAGMA table_info(cards)").fetchall()}
+            if "visual_mode" not in card_cols:
+                conn.execute("ALTER TABLE cards ADD COLUMN visual_mode TEXT")
             conn.commit()
         finally:
             conn.close()

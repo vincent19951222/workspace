@@ -21,7 +21,7 @@ from typing import Any, Callable
 from fastapi import HTTPException, status
 
 from ..ai_config_service import collect_runtime_secrets
-from ..article_service import load_article_bundle, save_recovery_snapshot
+from ..article_service import evaluate_preflight, load_article_bundle, save_recovery_snapshot
 from ..config import MEDIA_ROOT, PUBLISH_VENDOR_ROOT, Settings
 from ..db import Database, utc_now
 from ..renderer import LAYOUT_IMAGES, render_serialized_hit_style
@@ -310,34 +310,14 @@ class WeChatPushService:
                     },
                 )
 
-            # 完整预检：正文、标题、署名、摘要、封面、未决图位、运行中任务、HTML 体积
+            # 完整预检：与 /preflight 共用统一判定逻辑
             try:
-                preview_ser = serialize_article(
-                    article=art,
-                    groups=bundle["groups"],
-                    cards=bundle["cards"],
-                    assets=bundle["assets"],
-                    assets_dir=self.settings.assets_dir,
-                    mode="preview",
-                )
+                _preview_ser, issues = evaluate_preflight(bundle, self.settings.assets_dir)
             except SerializationError as exc:
                 raise HTTPException(
                     status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
                     detail={"code": "SERIALIZATION_ERROR", "nodeId": exc.node_id, "message": exc.message},
                 ) from None
-
-            issues: list[dict[str, Any]] = []
-            if not art["title"].strip():
-                issues.append({"kind": "meta", "field": "title", "message": "文章标题为空"})
-            if not art["author"].strip():
-                issues.append({"kind": "meta", "field": "author", "message": "文章署名为空"})
-            if not art["digest"].strip():
-                issues.append({"kind": "meta", "field": "digest", "message": "文章摘要为空"})
-            if not preview_ser.plain_text.strip() and not any(b.kind == "image" for b in preview_ser.render_blocks):
-                issues.append({"kind": "meta", "field": "body", "message": "正文为空"})
-            if bundle["active_job"] and bundle["active_job"]["status"] in ("queued", "running"):
-                issues.append({"kind": "job", "jobId": bundle["active_job"]["id"], "message": "仍有后台排版任务执行中"})
-            issues.extend(preview_ser.unresolved)
 
             if issues:
                 raise HTTPException(

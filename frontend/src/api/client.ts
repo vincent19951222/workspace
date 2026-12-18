@@ -15,6 +15,7 @@ import type {
   PreflightResponse,
   PreviewResponse,
   PushRecord,
+  RawInputResponse,
   ReasoningEffortMode,
   RecoveryResponse,
   UploadedAsset,
@@ -94,6 +95,7 @@ export const api = {
   runPreflight: (id: string) =>
     request<PreflightResponse>(`/api/articles/${id}/preflight`, { method: "POST" }),
 
+  getRawInput: (id: string) => request<RawInputResponse>(`/api/articles/${id}/raw-input`),
   getRecovery: (id: string) => request<RecoveryResponse>(`/api/articles/${id}/recovery`),
   getDiff: (id: string) => request<ArticleDiffResponse>(`/api/articles/${id}/diff`),
   createSnapshot: (id: string, revision: number, reason = "手动记录恢复点") =>

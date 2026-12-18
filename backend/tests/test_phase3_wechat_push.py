@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import io
+import re
 import sys
 from pathlib import Path
 from typing import Any
@@ -14,6 +15,7 @@ from PIL import Image
 from app.config import PUBLISH_VENDOR_ROOT, load_settings
 from app.db import Database, utc_now
 from app.main import create_app
+from app.renderer import LAYOUT_IMAGES
 from app.wechat.push_service import WeChatPushService
 
 if str(PUBLISH_VENDOR_ROOT) not in sys.path:
@@ -266,7 +268,10 @@ def test_wechat_push_unknown_timeout_readback_failure_reject_and_restart_recover
     assert recovered_svc.get_push("push_crash_rb")["status"] == "created_readback_failed"
     assert recovered_svc.get_push("push_crash_up")["status"] == "failed"
 
-def test_layout_images_in_mock_wechat_draft(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("extra_heading,missing_badge", [(False, False), (True, False), (False, True)])
+def test_layout_images_in_mock_wechat_draft(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, extra_heading: bool, missing_badge: bool
+) -> None:
     monkeypatch.setenv("WORKBENCH_TEAM_PASSCODE", "")
     monkeypatch.setenv("WORKBENCH_REQUIRE_AUTH", "0")
     monkeypatch.setenv("WECHAT_APP_ID", "wx_mock_id")
@@ -282,22 +287,36 @@ def test_layout_images_in_mock_wechat_draft(tmp_path: Path, monkeypatch: pytest.
 
     doc = article["document"]
     sid = doc["content"][1]["attrs"]["pairId"]
-    doc["content"] = _apply_structure(doc["content"], {
-        "headings": [{"beforeId": sid, "zh": "确认处理结果", "en": "Check the Result"}],
-    })
+    headings = [{"beforeId": sid, "zh": "确认处理结果", "en": "Check the Result"}]
+    if extra_heading:
+        headings.insert(0, {
+            "beforeId": doc["content"][0]["attrs"]["pairId"], "zh": "01 设备接入", "en": "Device Setup",
+        })
+    doc["content"] = _apply_structure(doc["content"], {"headings": headings})
     article = client.patch(f"/api/articles/{article['id']}", json={
         "revision": article["revision"], "document": doc,
     }).json()
     cid = article["coverCardId"]
     asset = client.post(f"/api/cards/{cid}/assets", files={"file": ("cover.png", _make_png((20, 90, 150)), "image/png")}).json()
     article = client.patch(f"/api/cards/{cid}", json={"revision": article["revision"], "adoptAssetId": asset["id"]}).json()
+    if missing_badge:
+        monkeypatch.setitem(LAYOUT_IMAGES, "robot-heading", tmp_path / "robot-heading.png")
     result = client.post(f"/api/articles/{article['id']}/drafts",
                          json={"revision": article["revision"], "operationId": "op_style_assets"})
+    if missing_badge:
+        assert result.status_code == 400
+        assert result.json()["detail"]["code"] == "IMAGE_INVALID"
+        assert "robot-heading.png" in result.json()["detail"]["message"]
+        assert fake.body_uploads == fake.draft_adds == 0
+        return
     assert result.status_code == 200, result.text
     assert result.json()["readbackStatus"] == "passed"
     saved = fake.stored_drafts["WX_DRAFT_001"]["content"]
-    assert saved.count("mmbiz.qpic.cn") == 4  # 机器人在提问和分隔线各出现一次
-    assert fake.body_uploads == 3
+    assert saved.count("mmbiz.qpic.cn") == 4 + len(headings)
+    assert fake.body_uploads == 4  # 所有标题共用一次上传，提问和分隔线也共用一次
+    urls = re.findall(r'<h2[^>]*><img [^>]*src="([^"]+)"', saved)
+    assert len(urls) == len(headings) and len(set(urls)) == 1
+    assert saved.count("01 设备接入") == int(extra_heading)
     assert "hero-tea-welcome" not in saved and "/api/assets" not in saved
     assert saved.count(">HIT 扫地僧</p>") == 1
     assert saved.count("确认处理结果") == saved.count("Check the Result") == 1

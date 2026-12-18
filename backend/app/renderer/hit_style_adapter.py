@@ -26,6 +26,7 @@ hs.LAYOUT_IMAGES.update(
         "signature": IP_ROOT / "hero-tea-welcome.png",
         "elder": IP_ROOT / "elder-45.png",
         "robot": IP_ROOT / "robot-45.png",
+        "robot-heading": IP_ROOT / "robot-heading.png",
     }
 )
 
@@ -116,36 +117,31 @@ def render_serialized_hit_style(
     - preview_mode=True 时允许配图占位并附带 data-card-id / data-group-id 供工作台双向定位；
     - preview_mode=False（微信推稿）绝不输出占位元素或工作台交互属性。
     """
-    chapters = 0
     fragments: list[str] = []
 
     for block in serialized.render_blocks:
         if block.kind == "heading":
             if block.level == 2:
-                chapters += 1
                 zh_html = _render_inline(block.zh_inline, in_h2=True)
                 en_html = _render_inline(block.en_inline, in_en=True, in_h2=True) if block.en_inline else ""
-                is_bi = bool(en_html)
-                number = _el(
-                    "span",
+                badge = _el(
+                    "img",
                     {
+                        "display": "block",
                         "flex": "0 0 auto",
-                        "marginRight": "12px",
-                        "marginTop": "2px" if is_bi else "0",
-                        "padding": "3px 9px",
-                        "backgroundColor": hs.BRAND_RED,
-                        "color": hs.WHITE,
-                        "borderRadius": "6px",
-                        "fontFamily": hs.DIN,
-                        "fontSize": "16px",
-                        "lineHeight": "1.25",
-                        "fontWeight": 800,
-                        "letterSpacing": "0.03em",
+                        "width": "28px",
+                        "height": "24px",
+                        "marginRight": "10px",
                     },
-                    {"aria-hidden": "true"},
-                    f"{chapters:02d}",
+                    {
+                        "src": hs.layout_src("robot-heading", preview_mode),
+                        "width": "28",
+                        "height": "24",
+                        "alt": "",
+                        "aria-hidden": "true",
+                    },
                 )
-                if is_bi:
+                if en_html:
                     title_stack = _el(
                         "span",
                         {"minWidth": 0, "display": "block"},
@@ -179,12 +175,10 @@ def render_serialized_hit_style(
                             )
                         ),
                     )
-                    h2_style = hs.STYLES["h2"].copy()
-                    h2_style["alignItems"] = "flex-start"
-                    fragments.append(_el("h2", h2_style, inner_html=number + title_stack))
                 else:
-                    title_span = _el("span", {"minWidth": 0, "color": hs.WHITE, "fontFamily": hs.SANS}, inner_html=zh_html)
-                    fragments.append(_el("h2", hs.STYLES["h2"], inner_html=number + title_span))
+                    title_stack = _el("span", {"minWidth": 0, "color": hs.WHITE, "fontFamily": hs.SANS}, inner_html=zh_html)
+                h2_style = {**hs.STYLES["h2"], "alignItems": "flex-start"}
+                fragments.append(_el("h2", h2_style, inner_html=badge + title_stack))
             elif block.level == 3:
                 zh_html = _render_inline(block.zh_inline)
                 en_html = _render_inline(block.en_inline, in_en=True) if block.en_inline else ""

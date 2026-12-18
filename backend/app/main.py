@@ -32,7 +32,9 @@ from .article_service import (
     create_article_from_import,
     create_figure_group,
     delete_article,
+    evaluate_preflight,
     format_article_api_response,
+    get_raw_input,
     get_recovery_history,
     list_articles,
     load_article_bundle,
@@ -355,6 +357,10 @@ def create_app(
     # Recovery Snapshots & Restore
     # ------------------------------------------------------------------
 
+    @app.get("/api/articles/{article_id}/raw-input", dependencies=[Depends(require_team)])
+    def api_get_raw_input(article_id: str) -> dict[str, Any]:
+        return get_raw_input(db, article_id)
+
     @app.get("/api/articles/{article_id}/recovery", dependencies=[Depends(require_team)])
     def api_get_recovery(article_id: str) -> dict[str, Any]:
         return get_recovery_history(db, article_id)
@@ -427,6 +433,7 @@ def create_app(
             card_id,
             expected_revision=payload.revision,
             card_type=payload.cardType,
+            visual_mode=payload.visualMode,
             name=payload.name,
             summary=payload.summary,
             caption_zh=payload.captionZh,
@@ -654,27 +661,13 @@ def create_app(
         try:
             bundle = load_article_bundle(conn, article_id)
             art = bundle["article"]
-            serialized = serialize_article(
-                article=art,
-                groups=bundle["groups"],
-                cards=bundle["cards"],
-                assets=bundle["assets"],
-                assets_dir=settings.assets_dir,
-                mode="preview",
-            )
-            issues: list[dict[str, Any]] = []
-            if not art["title"].strip():
-                issues.append({"kind": "meta", "field": "title", "message": "文章标题为空"})
-            if not art["author"].strip():
-                issues.append({"kind": "meta", "field": "author", "message": "文章署名为空"})
-            if not art["digest"].strip():
-                issues.append({"kind": "meta", "field": "digest", "message": "文章摘要为空"})
-            if not serialized.plain_text.strip() and not any(b.kind == "image" for b in serialized.render_blocks):
-                issues.append({"kind": "meta", "field": "body", "message": "正文为空"})
-            if bundle["active_job"]:
-                issues.append({"kind": "job", "jobId": bundle["active_job"]["id"], "message": "仍有后台排版任务执行中"})
-            for u in serialized.unresolved:
-                issues.append(u)
+            try:
+                serialized, issues = evaluate_preflight(bundle, settings.assets_dir)
+            except SerializationError as exc:
+                raise HTTPException(
+                    status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                    detail={"code": "SERIALIZATION_ERROR", "nodeId": exc.node_id, "message": exc.message},
+                ) from None
 
             html_bytes = 0
             if not serialized.unresolved:

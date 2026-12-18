@@ -23,6 +23,7 @@ from ..config import ImageModelConfig, Settings, TextModelProfile
 
 AUTO_STAGE_REASONING_EFFORT: dict[str, str] = {
     "full_plan": "low",
+    "plan_review": "none",
     "section_refine": "none",
     "prose_fix": "none",
     "card_prompt": "none",
@@ -239,11 +240,14 @@ class OpenAIResponsesClient:
     ) -> tuple[int, float]:
         base_timeout = self.profile.timeout_seconds
         if effort == "low":
-            return max(base_max_tokens, 2048 if is_probe else 8192), max(base_timeout, 120.0)
+            target_tokens = 2048 if is_probe else min(32768, max(base_max_tokens + 4096, 8192))
+            return max(base_max_tokens, target_tokens), max(base_timeout, 120.0)
         if effort == "high":
-            return max(base_max_tokens, 4096 if is_probe else 16384), max(base_timeout, 180.0)
+            target_tokens = 4096 if is_probe else min(32768, max(base_max_tokens + 8192, 16384))
+            return max(base_max_tokens, target_tokens), max(base_timeout, 180.0)
         if effort == "max":
-            return max(base_max_tokens, 4096 if is_probe else 32768), max(base_timeout, 240.0)
+            target_tokens = 4096 if is_probe else min(65536, max(base_max_tokens + 16384, 32768))
+            return max(base_max_tokens, target_tokens), max(base_timeout, 240.0)
         return base_max_tokens, base_timeout
 
     def _post_once(
@@ -299,6 +303,9 @@ class OpenAIResponsesClient:
         max_output_tokens: int = 4096,
         max_retries: int = 2,
         reasoning_effort: str | None = None,
+        retry_on_truncate: bool = False,
+        max_http_calls: int | None = None,
+        timeout_override: float | None = None,
         on_event: Callable[[str, dict[str, Any]], None] | None = None,
     ) -> dict[str, Any]:
         """调用 Responses API 并解析严格 JSON 对象（支持多渠道与 DeepSeek 思考档位及兼容降级）。"""
@@ -309,11 +316,19 @@ class OpenAIResponsesClient:
         use_schema = self.profile.json_mode != "json_object" and json_schema is not None
         eff_effort = self._resolve_reasoning_effort(schema_name, reasoning_effort)
         effort_fallback_used = False
+        dropped_reasoning_on_truncate = False
+        current_max_tokens = max_output_tokens
+        token_cap_8k = False
+        truncate_retries = 0
         transient_retries = 0
         json_retries = 0
         is_probe = schema_name == "health_probe"
         http_calls = 0
+        call_limit = int(max_http_calls) if (max_http_calls is not None and int(max_http_calls) >= 1) else None
         started = time.perf_counter()
+
+        def can_retry_http() -> bool:
+            return call_limit is None or http_calls < call_limit
 
         def emit(ev: str, **extra: Any) -> None:
             if on_event is None:
@@ -336,10 +351,14 @@ class OpenAIResponsesClient:
                 text_format = {"type": "json_object"}
 
             req_max_tokens, req_timeout = self._adjust_budget_for_effort(
-                base_max_tokens=max_output_tokens,
+                base_max_tokens=current_max_tokens,
                 effort=eff_effort,
                 is_probe=is_probe,
             )
+            if timeout_override is not None:
+                req_timeout = max(0.5, float(timeout_override))
+            if token_cap_8k:
+                req_max_tokens = min(req_max_tokens, 8192)
 
             req_body: dict[str, Any] = {
                 "model": self.profile.model,
@@ -377,6 +396,22 @@ class OpenAIResponsesClient:
                 )
                 return parsed
             except AIError as exc:
+                # 若设置了单次/有界 HTTP 请求次数上限（如条件复审），所有兼容降级与重试均不得突破该上限
+                if not can_retry_http():
+                    emit(
+                        "ai_call_failed",
+                        schema=schema_name,
+                        profile_id=self.profile.id,
+                        model=self.profile.model,
+                        json_mode="json_schema" if use_schema else "json_object",
+                        reasoning_effort=eff_effort or "none",
+                        call_count=http_calls,
+                        duration_ms=int((time.perf_counter() - started) * 1000),
+                        status="failed",
+                        error_code=exc.code,
+                        error_type=type(exc).__name__,
+                    )
+                    raise
                 # 兼容不完全支持 json_schema 的网关：仅在首次 400 且启用 schema 时降级 json_object
                 if exc.code == "AI_BAD_REQUEST" and use_schema:
                     use_schema = False
@@ -386,6 +421,18 @@ class OpenAIResponsesClient:
                         profile_id=self.profile.id,
                         model=self.profile.model,
                         fallback="json_schema->json_object",
+                        attempt=http_calls,
+                    )
+                    continue
+                # 若截断后降级 effort="none" 被网关拒绝，则省略 reasoning 参数
+                if exc.code == "AI_BAD_REQUEST" and dropped_reasoning_on_truncate and eff_effort == "none":
+                    eff_effort = None
+                    emit(
+                        "ai_param_fallback",
+                        schema=schema_name,
+                        profile_id=self.profile.id,
+                        model=self.profile.model,
+                        fallback="effort:none->omit",
                         attempt=http_calls,
                     )
                     continue
@@ -402,6 +449,59 @@ class OpenAIResponsesClient:
                         attempt=http_calls,
                     )
                     continue
+                # 兼容限制 max_output_tokens <= 8192 的上游网关（如部分 DeepSeek 渠道）
+                if exc.code == "AI_BAD_REQUEST" and req_max_tokens > 8192 and not token_cap_8k:
+                    token_cap_8k = True
+                    current_max_tokens = min(current_max_tokens, 8192)
+                    emit(
+                        "ai_param_fallback",
+                        schema=schema_name,
+                        profile_id=self.profile.id,
+                        model=self.profile.model,
+                        fallback="max_tokens->8192",
+                        attempt=http_calls,
+                    )
+                    continue
+                # 非分批调用遇输出截断：先抬高预算或关闭深度思考释放 JSON 输出额度
+                if exc.code == "AI_TRUNCATED" and retry_on_truncate and truncate_retries < 2:
+                    truncate_retries += 1
+                    if eff_effort in {"low", "high", "max"} and (
+                        token_cap_8k or req_max_tokens >= 16384 or truncate_retries >= 2
+                    ):
+                        eff_effort = None if effort_fallback_used else "none"
+                        dropped_reasoning_on_truncate = True
+                        emit(
+                            "ai_param_fallback",
+                            schema=schema_name,
+                            profile_id=self.profile.id,
+                            model=self.profile.model,
+                            fallback="truncated->effort:none",
+                            attempt=http_calls,
+                        )
+                        continue
+                    if not token_cap_8k and req_max_tokens < 24576:
+                        current_max_tokens = min(24576, max(req_max_tokens * 2, 16384))
+                        emit(
+                            "ai_param_fallback",
+                            schema=schema_name,
+                            profile_id=self.profile.id,
+                            model=self.profile.model,
+                            fallback=f"truncated->max_tokens:{current_max_tokens}",
+                            attempt=http_calls,
+                        )
+                        continue
+                    if eff_effort in {"low", "high", "max"}:
+                        eff_effort = None if effort_fallback_used else "none"
+                        dropped_reasoning_on_truncate = True
+                        emit(
+                            "ai_param_fallback",
+                            schema=schema_name,
+                            profile_id=self.profile.id,
+                            model=self.profile.model,
+                            fallback="truncated->effort:none",
+                            attempt=http_calls,
+                        )
+                        continue
                 # DeepSeek json_object 偶发空内容或坏 JSON 时允许重试 1 次
                 if exc.code == "AI_INVALID_JSON" and json_retries < 1 and max_retries > 0:
                     json_retries += 1
@@ -441,7 +541,7 @@ class OpenAIResponsesClient:
                 )
                 raise
             except ValueError as exc:
-                if json_retries < 1 and max_retries > 0:
+                if can_retry_http() and json_retries < 1 and max_retries > 0:
                     json_retries += 1
                     emit(
                         "ai_param_fallback",

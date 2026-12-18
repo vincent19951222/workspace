@@ -1,10 +1,18 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from "vue";
+import { computed, onBeforeUnmount, onMounted, ref } from "vue";
 import { useRouter } from "vue-router";
 import AppIcon from "@/components/AppIcon.vue";
 import { api, ApiError } from "@/api/client";
 import { useUiStore } from "@/stores/ui";
+import { deriveStageFromSummary, type DerivedArticleStage } from "@/utils/articleStage";
+import {
+  formatHtmlPasteSummary,
+  htmlToCleanMarkdown,
+  shouldConvertHtmlPaste,
+} from "@/utils/pasteToMarkdown";
 import type { ArticleSummary } from "@/types/workbench";
+
+const LAST_OPENED_ARTICLE_KEY = "hitWorkbenchLastArticleId";
 
 const router = useRouter();
 const ui = useUiStore();
@@ -12,6 +20,7 @@ const ui = useUiStore();
 const inputText = ref("");
 const pendingFile = ref<File | null>(null);
 const fileNotice = ref("");
+const richPasteFallback = ref<{ plainText: string; summary: string } | null>(null);
 const dragOver = ref(false);
 const inputFocused = ref(false);
 const submitting = ref(false);
@@ -72,26 +81,86 @@ function nudgeMascot() {
 }
 
 const articles = ref<ArticleSummary[]>([]);
+const allUnfilteredArticles = ref<ArticleSummary[]>([]);
 const searchQuery = ref("");
 const loadingList = ref(false);
 const fileInput = ref<HTMLInputElement | null>(null);
+const lastOpenedId = ref("");
+let listRequestSeq = 0;
+let searchDebounceTimer: number | undefined;
+
+function readLastOpenedId(): string {
+  try {
+    return window.localStorage.getItem(LAST_OPENED_ARTICLE_KEY) || "";
+  } catch {
+    return "";
+  }
+}
+
+const lastVisitedArticle = computed<ArticleSummary | null>(() => {
+  if (!lastOpenedId.value) return null;
+  return allUnfilteredArticles.value.find((a) => a.id === lastOpenedId.value) || null;
+});
+
+const lastVisitedStage = computed<DerivedArticleStage | null>(() =>
+  lastVisitedArticle.value ? deriveStageFromSummary(lastVisitedArticle.value) : null,
+);
+
+function stageOf(item: ArticleSummary): DerivedArticleStage {
+  return deriveStageFromSummary(item);
+}
+
+function coverProgressText(item: ArticleSummary): string {
+  if (item.coverState === "generating") return "封面生成中";
+  if (item.coverState === "pending-adopt" || item.coverPendingAdopt) return "封面待核对";
+  if (item.coverState === "failed") return "封面失败";
+  if (item.coverState === "stale") return "封面待核对变更";
+  if (item.coverReady === 1) return "封面已采用";
+  return "封面待制作";
+}
+
+function openArticleByStage(item: ArticleSummary) {
+  const st = deriveStageFromSummary(item);
+  if (st.routeAction) {
+    void router.push({ path: `/articles/${item.id}`, query: { action: st.routeAction } });
+    return;
+  }
+  void router.push(`/articles/${item.id}`);
+}
 
 async function fetchList() {
+  const seq = ++listRequestSeq;
+  const query = searchQuery.value.trim();
   loadingList.value = true;
   try {
-    const res = await api.listArticles(searchQuery.value);
+    const res = await api.listArticles(query);
+    if (seq !== listRequestSeq) return;
     articles.value = res.items;
+    if (!query) {
+      allUnfilteredArticles.value = res.items;
+    }
   } catch (e) {
+    if (seq !== listRequestSeq) return;
     ui.showToast(e instanceof ApiError ? e.message : "加载团队稿件失败");
   } finally {
-    loadingList.value = false;
+    if (seq === listRequestSeq) {
+      loadingList.value = false;
+    }
   }
+}
+
+function onSearchInput() {
+  window.clearTimeout(searchDebounceTimer);
+  searchDebounceTimer = window.setTimeout(() => {
+    void fetchList();
+  }, 180);
 }
 
 async function loadHl7Sample() {
   try {
     const res = await api.getHl7Sample();
     pendingFile.value = null;
+    richPasteFallback.value = null;
     fileNotice.value = `已载入示例：${res.filename}`;
     inputText.value = res.text;
   } catch (e) {
@@ -116,6 +185,7 @@ async function handlePickedFile(file: File | undefined | null) {
 
   if (ext === "docx") {
     pendingFile.value = file;
+    richPasteFallback.value = null;
     inputText.value = "";
     fileNotice.value = `已就绪 Word 文件：${file.name}（${Math.max(1, Math.round(file.size / 1024))} KB），点击「一键排版」解析入库`;
     return;
@@ -128,6 +198,7 @@ async function handlePickedFile(file: File | undefined | null) {
       return;
     }
     pendingFile.value = null;
+    richPasteFallback.value = null;
     inputText.value = text;
     fileNotice.value = `已读取文件：${file.name}`;
   } catch {
@@ -152,17 +223,70 @@ function clearFile() {
   fileNotice.value = "";
 }
 
+function onRawPaste(e: ClipboardEvent) {
+  if (pendingFile.value) return;
+  const html = e.clipboardData?.getData("text/html") || "";
+  const plain = e.clipboardData?.getData("text/plain") || "";
+  if (!shouldConvertHtmlPaste(html, plain)) return;
+
+  const { markdown, stats } = htmlToCleanMarkdown(html);
+  const normalizedPlain = plain.replace(/\r\n/g, "\n").replace(/\r/g, "\n");
+  if (!markdown || markdown === normalizedPlain.trim()) return;
+
+  e.preventDefault();
+  const el = rawInputEl.value;
+  const start = el ? el.selectionStart : inputText.value.length;
+  const end = el ? el.selectionEnd : inputText.value.length;
+  const before = inputText.value.slice(0, start);
+  const after = inputText.value.slice(end);
+
+  const mdResult = `${before}${markdown}${after}`;
+  const plainResult = `${before}${normalizedPlain}${after}`;
+
+  inputText.value = mdResult;
+  fileNotice.value = "";
+  richPasteFallback.value = {
+    plainText: plainResult,
+    summary: formatHtmlPasteSummary(stats),
+  };
+
+  const caretPos = start + markdown.length;
+  requestAnimationFrame(() => {
+    if (rawInputEl.value) {
+      rawInputEl.value.selectionStart = caretPos;
+      rawInputEl.value.selectionEnd = caretPos;
+    }
+  });
+}
+
+function revertToPlainPaste() {
+  if (!richPasteFallback.value) return;
+  inputText.value = richPasteFallback.value.plainText;
+  richPasteFallback.value = null;
+  ui.showToast("已切换为纯文本粘贴");
+}
+
+function dismissRichPasteNotice() {
+  richPasteFallback.value = null;
+}
+
 async function startWorkbench() {
   if (!pendingFile.value && !inputText.value.trim()) return;
   submitting.value = true;
+  const clickStartMs = Date.now();
   try {
     const created = pendingFile.value
       ? await api.importArticleFile(pendingFile.value)
       : await api.createArticleText(inputText.value.trim(), "", "md");
     if (ui.auth.aiConfigured) {
       try {
-        await api.startAutoLayout(created.id);
-        ui.showToast("原稿已载入，后台已启动分章补译与配图规划");
+        const started = await api.startAutoLayout(created.id);
+        try {
+          window.sessionStorage.setItem(`hitLayoutClickTs:${started.id}`, String(clickStartMs));
+        } catch {
+          // ignore storage restriction
+        }
+        ui.showToast("原稿已载入，后台已启动整理翻译与图文规划");
       } catch {
         ui.showToast("原稿已载入（可在工作台手动启动 AI 排版）");
       }
@@ -202,6 +326,15 @@ async function confirmDeleteArticle() {
   try {
     await api.deleteArticle(target.id);
     articles.value = articles.value.filter((a) => a.id !== target.id);
+    allUnfilteredArticles.value = allUnfilteredArticles.value.filter((a) => a.id !== target.id);
+    if (lastOpenedId.value === target.id) {
+      lastOpenedId.value = "";
+      try {
+        window.localStorage.removeItem(LAST_OPENED_ARTICLE_KEY);
+      } catch {
+        // ignore storage restriction
+      }
+    }
     deleteTarget.value = null;
     ui.showToast(`已删除稿件「${target.title}」`);
   } catch (e) {
@@ -211,7 +344,14 @@ async function confirmDeleteArticle() {
   }
 }
 
-onMounted(fetchList);
+onMounted(() => {
+  lastOpenedId.value = readLastOpenedId();
+  void fetchList();
+});
+
+onBeforeUnmount(() => {
+  window.clearTimeout(searchDebounceTimer);
+});
 </script>
 
 <template>
@@ -240,6 +380,40 @@ onMounted(fetchList);
 
     <div class="dot-canvas">
       <section class="home-wrap">
+        <div v-if="lastVisitedArticle && lastVisitedStage" class="resume-bar">
+          <div class="resume-main">
+            <span class="resume-tag">继续上次稿件</span>
+            <button
+              type="button"
+              class="resume-title-link"
+              @click="router.push(`/articles/${lastVisitedArticle.id}`)"
+            >
+              {{ lastVisitedArticle.title || "未命名稿件" }}
+            </button>
+            <span
+              class="status-badge"
+              :class="`is-${lastVisitedStage.tone}`"
+              :title="lastVisitedStage.statusTooltip"
+            >
+              <span v-if="lastVisitedStage.tone === 'running'" class="ai-pulse-dot" />
+              {{ lastVisitedStage.statusText }}
+            </span>
+            <small v-if="lastVisitedStage.secondaryText" class="resume-sub">
+              {{ lastVisitedStage.secondaryText }}
+            </small>
+          </div>
+          <div class="resume-actions">
+            <button
+              type="button"
+              class="outline"
+              @click="openArticleByStage(lastVisitedArticle)"
+            >
+              {{ lastVisitedStage.homeActionLabel }}
+              <AppIcon name="arrow" />
+            </button>
+          </div>
+        </div>
+
         <div class="hero-shell">
           <div class="hero-main">
             <div class="hero-head">
@@ -261,13 +435,22 @@ onMounted(fetchList);
                 ref="rawInputEl"
                 v-model="inputText"
                 :disabled="Boolean(pendingFile)"
-                placeholder="粘贴中文纯文本或 Markdown，或拖入 .md、.txt、.docx 文件..."
+                placeholder="粘贴中文纯文本、Markdown 或直接从公众号/飞书复制富文本，也可拖入 .md、.txt、.docx 文件..."
                 @focus="inputFocused = true"
                 @blur="inputFocused = false"
+                @paste="onRawPaste"
+                @input="richPasteFallback = null"
               />
               <div v-if="fileNotice" class="file-info">
                 <span>{{ fileNotice }}</span>
                 <button type="button" class="ghost" @click="clearFile">清除</button>
+              </div>
+              <div v-else-if="richPasteFallback" class="file-info">
+                <span>{{ richPasteFallback.summary }}</span>
+                <div class="row" style="gap: 4px">
+                  <button type="button" class="ghost" @click="revertToPlainPaste">改用纯文本</button>
+                  <button type="button" class="ghost" @click="dismissRichPasteNotice">关闭</button>
+                </div>
               </div>
               <div class="row composer-bar">
                 <button type="button" class="ghost" @click="fileInput?.click()">
@@ -331,7 +514,7 @@ onMounted(fetchList);
               v-model="searchQuery"
               placeholder="搜索标题或署名..."
               aria-label="搜索标题"
-              @input="fetchList"
+              @input="onSearchInput"
             />
           </label>
         </div>
@@ -356,30 +539,40 @@ onMounted(fetchList);
             <div class="row" style="min-width: 0">
               <img v-if="item.coverUrl" :src="item.coverUrl" alt="" class="thumb" />
               <span v-else class="thumb-placeholder"><AppIcon name="file" /></span>
-              <strong style="overflow: hidden; text-overflow: ellipsis; white-space: nowrap">
+              <button
+                type="button"
+                class="tr-title-btn"
+                :title="item.title"
+                @click="router.push(`/articles/${item.id}`)"
+              >
                 {{ item.title }}
-              </strong>
+              </button>
             </div>
             <span class="hide-sm">{{ item.author }}</span>
             <div class="counts hide-sm">
-              <span>正文 {{ item.bodyReady }}/{{ item.bodyTotal }}</span>
-              <span>封面 {{ item.coverReady }}/1</span>
+              <span>
+                正文已采用 {{ item.bodyReady }}/{{ item.bodyTotal }}
+                <template v-if="item.bodyPendingAdopt"> · 待核对 {{ item.bodyPendingAdopt }}</template>
+              </span>
+              <span class="counts-cover">{{ coverProgressText(item) }}</span>
             </div>
-            <span class="hide-sm">
+            <div class="status-cell hide-sm">
               <em
                 class="status-badge"
-                :class="{
-                  warn: item.status === '待配图' || item.status === '待核对',
-                  gray: item.status === '已推草稿',
-                }"
+                :class="`is-${stageOf(item).tone}`"
+                :title="stageOf(item).statusTooltip"
               >
-                {{ item.status }}
+                <span v-if="stageOf(item).tone === 'running'" class="ai-pulse-dot" />
+                {{ stageOf(item).statusText }}
               </em>
-            </span>
+              <small v-if="stageOf(item).secondaryText" class="status-sub">
+                {{ stageOf(item).secondaryText }}
+              </small>
+            </div>
             <small class="hide-sm" style="color: var(--muted)">{{ fmtRelative(item.updatedAt) }}</small>
             <div class="tr-actions">
-              <button type="button" class="link" @click="router.push(`/articles/${item.id}`)">
-                继续编辑
+              <button type="button" class="link" @click="openArticleByStage(item)">
+                {{ stageOf(item).homeActionLabel }}
                 <AppIcon name="arrow" />
               </button>
               <button
@@ -398,28 +591,30 @@ onMounted(fetchList);
     </div>
 
     <!-- Delete Article Confirmation Modal -->
-    <div v-if="deleteTarget" class="modal-backdrop" @click.self="!deleting && (deleteTarget = null)">
-      <div class="modal-panel" role="dialog" aria-label="确认删除稿件" style="max-width: 420px">
-        <div class="row modal-title-row">
-          <h2>确认删除这篇稿件？</h2>
-          <i class="spacer" />
-          <button type="button" class="close" :disabled="deleting" aria-label="关闭" @click="deleteTarget = null">
-            ×
-          </button>
-        </div>
-        <p style="margin: 0 0 8px; font-size: 14px; color: var(--ink)">
-          <strong>{{ deleteTarget.title || "未命名稿件" }}</strong>
-        </p>
-        <p style="margin: 0 0 18px; font-size: 13px; color: var(--muted); line-height: 1.6">
-          删除后将同步移除该稿件的正文、恢复点和本地配图文件，无法撤销；已经推送到微信公众号草稿箱的内容不受影响。
-        </p>
-        <div class="row" style="justify-content: flex-end; gap: 8px">
-          <button type="button" class="ghost" :disabled="deleting" @click="deleteTarget = null">取消</button>
-          <button type="button" class="error" :disabled="deleting" @click="confirmDeleteArticle">
-            {{ deleting ? "删除中..." : "确认删除" }}
-          </button>
+    <Transition name="modal-dialog">
+      <div v-if="deleteTarget" class="modal-backdrop" @click.self="!deleting && (deleteTarget = null)">
+        <div class="modal-panel" role="dialog" aria-label="确认删除稿件" style="max-width: 420px">
+          <div class="row modal-title-row">
+            <h2>确认删除这篇稿件？</h2>
+            <i class="spacer" />
+            <button type="button" class="close" :disabled="deleting" aria-label="关闭" @click="deleteTarget = null">
+              ×
+            </button>
+          </div>
+          <p style="margin: 0 0 8px; font-size: 14px; color: var(--ink)">
+            <strong>{{ deleteTarget.title || "未命名稿件" }}</strong>
+          </p>
+          <p style="margin: 0 0 18px; font-size: 13px; color: var(--muted); line-height: 1.6">
+            删除后将同步移除该稿件的正文、恢复点和本地配图文件，无法撤销；已经推送到微信公众号草稿箱的内容不受影响。
+          </p>
+          <div class="row" style="justify-content: flex-end; gap: 8px">
+            <button type="button" class="ghost" :disabled="deleting" @click="deleteTarget = null">取消</button>
+            <button type="button" class="danger-solid" :disabled="deleting" @click="confirmDeleteArticle">
+              {{ deleting ? "删除中..." : "确认删除" }}
+            </button>
+          </div>
         </div>
       </div>
-    </div>
+    </Transition>
   </div>
 </template>

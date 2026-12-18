@@ -175,6 +175,61 @@ def _make_hit_image_fence(card: dict[str, Any], source_pair_ids: list[str], file
     return "```hit-image\n" + json.dumps(payload, ensure_ascii=False, indent=2) + "\n```"
 
 
+def _card_unresolved_meta(
+    card: dict[str, Any],
+    latest_generations: dict[str, dict[str, Any]] | None,
+    *,
+    is_cover: bool,
+) -> dict[str, Any]:
+    gen = (latest_generations or {}).get(card["id"])
+    gen_st = str(gen.get("status") or "") if isinstance(gen, dict) else ""
+    gen_asset = gen.get("asset") if isinstance(gen, dict) else None
+    has_pending = bool(isinstance(gen, dict) and gen.get("isPendingAdopt") and gen_asset)
+    is_generating = gen_st in {"queued", "running"}
+    latest_gen_failed = gen_st == "failed" and not has_pending
+    has_prompt = bool((card.get("prompt") or "").strip())
+    card_name = (card.get("name") or "").strip() or ("公众号封面" if is_cover else f"图 {int(card.get('card_number') or 0):02d}")
+
+    if has_pending:
+        reason = "新封面已生成，待核对采用" if is_cover else "新图已生成，待核对采用"
+    elif is_generating:
+        reason = "封面正在生成中" if is_cover else "配图正在生成中"
+    elif card["state"] == "stale":
+        reason = "封面方案已修改，待核对变更" if is_cover else "设计已修改，待核对变更"
+    elif card["state"] == "failed":
+        reason = "封面提示词生成失败" if is_cover else "提示词生成失败"
+    elif latest_gen_failed:
+        reason = "封面 AI 生图失败" if is_cover else "AI 生图失败"
+    else:
+        reason = "尚未生成或上传封面" if is_cover else "尚未生成或上传成图"
+
+    return {
+        "cardName": card_name,
+        "hasPendingCandidate": has_pending,
+        "isGenerating": is_generating,
+        "latestGenFailed": latest_gen_failed,
+        "hasPrompt": has_prompt,
+        "reason": reason,
+    }
+
+
+def has_meaningful_body_content(serialized: SerializedArticle) -> bool:
+    """判断正文是否存在实质内容块（纯文本、图片、待采用配图槽、非空代码块或表格）。"""
+    if serialized.plain_text.strip():
+        return True
+    for block in serialized.render_blocks:
+        if block.kind in {"image", "placeholder"}:
+            return True
+        if block.kind == "code" and block.code_text.strip():
+            return True
+        if block.kind == "table" and (
+            any(h.strip() for h in block.table_headers)
+            or any(any(cell.strip() for cell in row) for row in block.table_rows)
+        ):
+            return True
+    return False
+
+
 def serialize_article(
     *,
     article: dict[str, Any],
@@ -219,17 +274,18 @@ def serialize_article(
     cover_card_id = article.get("cover_card_id")
     cover_card = cards.get(cover_card_id) if cover_card_id else None
     if not cover_card:
-        unresolved.append({"kind": "cover", "cardId": "", "cardNumber": 0, "reason": "缺少独立封面方案"})
+        unresolved.append({"kind": "cover", "cardId": "", "cardNumber": 0, "cardName": "公众号封面", "reason": "缺少独立封面方案"})
     else:
         cover_asset = assets.get(cover_card["asset_id"]) if cover_card.get("asset_id") else None
         if cover_card["state"] != "adopted" or not cover_asset:
+            meta = _card_unresolved_meta(cover_card, latest_generations, is_cover=True)
             unresolved.append(
                 {
                     "kind": "cover",
                     "cardId": cover_card["id"],
                     "cardNumber": 0,
                     "state": cover_card["state"],
-                    "reason": "封面未采用" if cover_card["state"] != "stale" else "封面方案已修改，待重新核对",
+                    **meta,
                 }
             )
         else:
@@ -481,6 +537,7 @@ def serialize_article(
                 c_asset = assets.get(c["asset_id"]) if c.get("asset_id") else None
                 if c["state"] != "adopted" or not c_asset:
                     all_adopted = False
+                    meta = _card_unresolved_meta(c, latest_generations, is_cover=False)
                     unresolved.append(
                         {
                             "kind": "card",
@@ -488,11 +545,7 @@ def serialize_article(
                             "groupId": group_id,
                             "cardNumber": c["card_number"],
                             "state": c["state"],
-                            "reason": (
-                                "提示词生成失败"
-                                if c["state"] == "failed"
-                                else ("设计已改，待核对" if c["state"] == "stale" else "尚未采用成图")
-                            ),
+                            **meta,
                         }
                     )
 

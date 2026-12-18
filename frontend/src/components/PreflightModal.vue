@@ -2,7 +2,7 @@
 import { computed, onMounted, ref, watch } from "vue";
 import { api, ApiError } from "@/api/client";
 import { useUiStore } from "@/stores/ui";
-import type { ArticleDetail, CardItem, PreflightResponse, PushRecord } from "@/types/workbench";
+import type { ArticleDetail, CardItem, PreflightIssue, PreflightResponse, PushRecord } from "@/types/workbench";
 
 const props = defineProps<{
   article: ArticleDetail;
@@ -13,22 +13,29 @@ const emit = defineEmits<{
   updated: [article: ArticleDetail];
   openDraw: [card: CardItem];
   locateCard: [cardId: string];
+  focusEditor: [target: "title" | "body"];
 }>();
 
 const ui = useUiStore();
 const author = ref(props.article.author);
 const digest = ref(props.article.digest);
+const authorDirty = ref(false);
+const digestDirty = ref(false);
 
 watch(
   () => props.article.author,
   (val) => {
-    author.value = val;
+    if (!authorDirty.value) {
+      author.value = val;
+    }
   },
 );
 watch(
   () => props.article.digest,
   (val) => {
-    digest.value = val;
+    if (!digestDirty.value) {
+      digest.value = val;
+    }
   },
 );
 const preflight = ref<PreflightResponse | null>(null);
@@ -42,7 +49,20 @@ const activeOpId = ref<string | null>(null);
 const coverCard = computed(() => props.article.cards.find((c) => c.isCover) || null);
 const latestPush = computed<PushRecord | null>(() => pushes.value[0] || props.article.latestPush || null);
 const hasPendingUnknown = computed(() => latestPush.value?.status === "unknown");
+const hasPendingReadback = computed(
+  () =>
+    latestPush.value?.status === "created_readback_failed" ||
+    latestPush.value?.status === "created_pending_readback",
+);
+const hasWechatBlock = computed(() => hasPendingUnknown.value || hasPendingReadback.value);
 const hasVerifiedBefore = computed(() => pushes.value.some((p) => p.status === "verified"));
+
+const primaryDisabledReason = computed(() => {
+  if (hasPendingUnknown.value) return "请先核对微信草稿箱并点击上方确认按钮，防止重复创建草稿。";
+  if (hasPendingReadback.value) return "草稿已创建，请先点击上方「仅重查回读」核对已有草稿。";
+  if (preflight.value && !preflight.value.ready) return `请先处理上方 ${preflight.value.issues.length} 项问题后再送稿。`;
+  return "";
+});
 
 function genOperationId(): string {
   if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
@@ -78,7 +98,11 @@ async function runCheck() {
 }
 
 async function saveMeta() {
-  if (author.value === props.article.author && digest.value === props.article.digest) return;
+  if (author.value === props.article.author && digest.value === props.article.digest) {
+    authorDirty.value = false;
+    digestDirty.value = false;
+    return;
+  }
   savingMeta.value = true;
   try {
     const updated = await api.updateArticle(props.article.id, {
@@ -86,6 +110,8 @@ async function saveMeta() {
       author: author.value,
       digest: digest.value,
     });
+    authorDirty.value = false;
+    digestDirty.value = false;
     emit("updated", updated);
     await runCheck();
   } catch (e) {
@@ -95,13 +121,53 @@ async function saveMeta() {
   }
 }
 
-function fixCard(cardId: unknown) {
+function issueCardCode(issue: PreflightIssue): string {
+  if (issue.kind === "cover") return "封面";
+  if (issue.kind === "card") {
+    const num = Number(issue.cardNumber || 0);
+    return num > 0 ? `图 ${String(num).padStart(2, "0")}` : "配图";
+  }
+  return "";
+}
+
+function issueCardName(issue: PreflightIssue): string {
+  if (issue.cardName) return String(issue.cardName);
+  if (issue.cardId) {
+    const card = props.article.cards.find((c) => c.id === issue.cardId);
+    if (card) return card.isCover ? "公众号封面" : card.name || "正文配图";
+  }
+  return "";
+}
+
+function issueActionLabel(issue: PreflightIssue): string {
+  const card = issue.cardId ? props.article.cards.find((c) => c.id === issue.cardId) : null;
+  const hasPending = Boolean(
+    issue.hasPendingCandidate || (card?.latestGeneration?.isPendingAdopt && card?.latestGeneration?.asset),
+  );
+  const isGen = Boolean(
+    issue.isGenerating ||
+      card?.latestGeneration?.status === "queued" ||
+      card?.latestGeneration?.status === "running",
+  );
+  if (hasPending) return "核对并采用";
+  if (isGen) return "查看进度";
+  if (issue.state === "stale" || card?.state === "stale") return "核对变更";
+  return "生成或上传";
+}
+
+async function fixCard(cardId: unknown) {
+  if (author.value !== props.article.author || digest.value !== props.article.digest) {
+    await saveMeta();
+  }
   const card = props.article.cards.find((c) => c.id === cardId);
   if (card) emit("openDraw", card);
 }
 
 async function restoreGroupIssue(groupId: unknown) {
   if (!groupId || typeof groupId !== "string") return;
+  if (author.value !== props.article.author || digest.value !== props.article.digest) {
+    await saveMeta();
+  }
   try {
     const updated = await api.restoreGroup(groupId, props.article.revision);
     emit("updated", updated);
@@ -113,7 +179,7 @@ async function restoreGroupIssue(groupId: unknown) {
 }
 
 async function pushToWechat() {
-  if (pushing.value || !preflight.value?.ready || hasPendingUnknown.value) return;
+  if (pushing.value || !preflight.value?.ready || hasWechatBlock.value) return;
   if (author.value !== props.article.author || digest.value !== props.article.digest) {
     await saveMeta();
   }
@@ -204,7 +270,10 @@ onMounted(runCheck);
       </div>
 
       <div
-        v-else-if="latestPush && latestPush.status === 'created_readback_failed'"
+        v-else-if="
+          latestPush &&
+          (latestPush.status === 'created_readback_failed' || latestPush.status === 'created_pending_readback')
+        "
         style="
           padding: 10px 12px;
           border-radius: var(--r-sm);
@@ -217,7 +286,8 @@ onMounted(runCheck);
       >
         <strong>草稿已创建，待回读核对</strong>
         <div style="margin: 4px 0 8px; font-size: 12.5px">
-          草稿 ID：<code>{{ latestPush.wechatMediaId }}</code> · {{ latestPush.errorMessage }}
+          草稿 ID：<code>{{ latestPush.wechatMediaId }}</code>
+          <template v-if="latestPush.errorMessage"> · {{ latestPush.errorMessage }}</template>
         </div>
         <button type="button" class="outline" :disabled="rechecking" @click="recheckReadback(latestPush.id)">
           {{ rechecking ? "重查中..." : "仅重查回读（不新建草稿）" }}
@@ -279,12 +349,13 @@ onMounted(runCheck);
           :disabled="pushing"
           style="
             width: 100%;
-            height: 34px;
+            height: 36px;
             padding: 0 10px;
             border-radius: var(--r-sm);
             border: 1px solid var(--line-strong);
             background: var(--paper);
           "
+          @input="authorDirty = true"
           @blur="saveMeta"
         />
       </label>
@@ -296,6 +367,7 @@ onMounted(runCheck);
           :disabled="pushing"
           class="pop-textarea"
           style="min-height: 64px"
+          @input="digestDirty = true"
           @blur="saveMeta"
         />
       </label>
@@ -317,59 +389,62 @@ onMounted(runCheck);
           ✓ 预检通过：标题、署名、摘要、独立封面、全部正文图与 HTML 体积（{{ (preflight.htmlBytes / 1024).toFixed(1) }} KB）均满足微信草稿要求。
         </div>
         <div v-else style="margin-bottom: 12px">
-          <div style="font-size: 13px; font-weight: 700; color: var(--warn); margin-bottom: 6px">
-            还有 {{ preflight.issues.length }} 项待处理（推稿一律拦截未决图位）：
+          <div style="font-size: 13px; font-weight: 700; color: var(--warn); margin-bottom: 8px">
+            处理以下问题后即可送稿（共 {{ preflight.issues.length }} 项）：
           </div>
           <div
             v-for="(issue, idx) in preflight.issues"
-            :key="idx"
-            class="row"
-            style="
-              padding: 8px 10px;
-              margin-bottom: 6px;
-              border-radius: var(--r-sm);
-              background: var(--subtle);
-              border: 1px solid var(--line);
-              font-size: 13px;
-            "
+            :key="`${issue.kind || 'i'}-${issue.cardId || issue.field || idx}`"
+            class="preflight-issue-row"
           >
-            <span>{{ issue.reason || issue.message }}</span>
-            <i class="spacer" />
-            <button
-              v-if="issue.kind === 'card' && issue.cardId"
-              type="button"
-              class="ghost"
-              @click="emit('locateCard', String(issue.cardId))"
-            >
-              定位
-            </button>
-            <button
-              v-if="issue.cardId"
-              type="button"
-              class="outline"
-              @click="fixCard(issue.cardId)"
-            >
-              {{ issue.kind === "cover" ? "补封面" : "补图" }}
-            </button>
-            <button
-              v-if="issue.kind === 'card' && issue.groupId"
-              type="button"
-              class="ghost"
-              @click="restoreGroupIssue(issue.groupId)"
-            >
-              保留文字
-            </button>
+            <div class="preflight-issue-main">
+              <div v-if="issueCardCode(issue)" class="preflight-issue-title">
+                <span class="preflight-issue-code" :class="{ 'is-cover': issue.kind === 'cover' }">
+                  {{ issueCardCode(issue) }}
+                </span>
+                <strong class="preflight-issue-name">{{ issueCardName(issue) }}</strong>
+              </div>
+              <span class="preflight-issue-reason">{{ issue.reason || issue.message }}</span>
+            </div>
+            <div class="preflight-issue-actions">
+              <button
+                v-if="issue.cardId"
+                type="button"
+                class="outline"
+                :disabled="savingMeta || pushing"
+                @click="fixCard(issue.cardId)"
+              >
+                {{ issueActionLabel(issue) }}
+              </button>
+              <button
+                v-if="issue.kind === 'card' && issue.groupId"
+                type="button"
+                class="ghost"
+                :disabled="savingMeta || pushing"
+                @click="restoreGroupIssue(issue.groupId)"
+              >
+                保留文字
+              </button>
+              <button
+                v-if="issue.kind === 'meta' && (issue.field === 'body' || issue.field === 'title')"
+                type="button"
+                class="outline"
+                @click="emit('focusEditor', issue.field === 'title' ? 'title' : 'body')"
+              >
+                {{ issue.field === "title" ? "去填标题" : "编辑正文" }}
+              </button>
+            </div>
           </div>
         </div>
       </div>
 
       <!-- Primary WeChat Draft Push Action -->
-      <div class="row" style="margin: 14px 0">
+      <div style="margin: 14px 0">
         <button
           type="button"
           class="primary big"
           style="width: 100%"
-          :disabled="pushing || savingMeta || !preflight?.ready || hasPendingUnknown"
+          :disabled="pushing || savingMeta || !preflight?.ready || hasWechatBlock"
           @click="pushToWechat"
         >
           {{
@@ -380,6 +455,12 @@ onMounted(runCheck);
                 : "送入微信草稿箱"
           }}
         </button>
+        <small
+          v-if="primaryDisabledReason"
+          style="display: block; margin-top: 6px; color: var(--muted); font-size: 12px; text-align: center"
+        >
+          {{ primaryDisabledReason }}
+        </small>
       </div>
 
       <!-- Secondary Local Export Options -->
@@ -389,13 +470,13 @@ onMounted(runCheck);
       >
         <small style="color: var(--muted)">离线导出：</small>
         <a class="ref-chip" :href="`/api/articles/${article.id}/export?format=clean_md`" download>
-          article.md
+          正文 Markdown
         </a>
         <a class="ref-chip" :href="`/api/articles/${article.id}/export?format=work_md`" download>
-          工作稿 (.md)
+          工作稿 Markdown
         </a>
         <a class="ref-chip" :href="`/api/articles/${article.id}/export?format=zip`" download>
-          AGENTS.md 稿件包 (.zip)
+          完整稿件包
         </a>
       </div>
     </div>

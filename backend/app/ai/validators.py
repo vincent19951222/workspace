@@ -15,7 +15,205 @@ from typing import Any
 from ..renderer import hs
 
 VALID_CARD_TYPES = {"comic", "info", "compare", "flow", "checklist", "scene"}
+VALID_VISUAL_MODES = {"inline", "standalone"}
+ALLOWED_BODY_RATIOS = {"3:2", "1:1", "2:3"}
+ALLOWED_COVER_RATIOS = {"2.35:1", "16:9", "3:2"}
 FORBIDDEN_PROMPT_PHRASES = ("见项目规范", "见上文", "同上")
+DEFAULT_RATIO_WARN_THRESHOLD = 0.35
+
+_EXPECTED_BODY_ORIENTATION = {
+    "3:2": "landscape",
+    "1:1": "square",
+    "2:3": "portrait",
+}
+_EXPECTED_BODY_PIXEL = {
+    "3:2": "1536x1024",
+    "1:1": "1024x1024",
+    "2:3": "1024x1536",
+}
+_PIXEL_TO_RATIO = {
+    "1536x1024": "3:2",
+    "1024x1024": "1:1",
+    "1024x1536": "2:3",
+    "1024x2320": "1024x2320",
+}
+_ORIENTATION_WORD_TO_KEY = {
+    "横版": "landscape",
+    "横图": "landscape",
+    "横向画幅": "landscape",
+    "横向构图": "landscape",
+    "方形": "square",
+    "方图": "square",
+    "正方形": "square",
+    "竖版": "portrait",
+    "竖图": "portrait",
+    "竖向画幅": "portrait",
+    "竖向构图": "portrait",
+}
+_CANVAS_HEADER_RE = re.compile(r"^\s*(?:【?\s*画幅\s*】?|目标画幅|画幅比例|画面比例)\s*[:：]?\s*(.+)$")
+_EXPLICIT_PIXEL_RE = re.compile(r"(?<!\d)(1536\s*x\s*1024|1024\s*x\s*1024|1024\s*x\s*1536|1024\s*x\s*2320)(?!\d)", re.I)
+_DIRECTIVE_BEFORE_RATIO_RE = re.compile(
+    r"(?:画幅|版幅|长宽比|画面比例|目标比例|目标尺寸|生成(?:一张)?|使用|采用)[^。\n，,；;]{0,12}?"
+    r"(?<!\d)(2\.35\s*:\s*1|16\s*:\s*9|4\s*:\s*3|3\s*:\s*2|1\s*:\s*1|2\s*:\s*3)(?!\d)"
+)
+_DIRECTIVE_AFTER_RATIO_RE = re.compile(
+    r"(?<!\d)(2\.35\s*:\s*1|16\s*:\s*9|4\s*:\s*3|3\s*:\s*2|1\s*:\s*1|2\s*:\s*3)(?!\d)"
+    r"\s*(?:超宽|横版|横图|横向|竖版|竖图|竖向|方形|方图|正方形|画幅|构图|比例)"
+)
+_DIRECTIVE_ORIENTATION_RE = re.compile(
+    r"(?:(?:画幅|版幅|目标画幅|构图|生成(?:一张)?|采用|使用)[^。\n，,；;]{0,10}?(横版|横图|横向画幅|横向构图|方形|方图|正方形|竖版|竖图|竖向画幅|竖向构图))"
+    r"|(?:(横版|横图|方形|方图|正方形|竖版|竖图)\s*(?:画幅|构图|双语|知识|信息|对照|对比|流程|清单|场景|卡片|插图|海报))"
+)
+
+
+def compute_plan_budget(total_cjk: int) -> dict[str, Any]:
+    """按整理后可转图中文汉字数分档，返回最少正文配图数、建议张数与统一 35% 编辑参考提醒线。"""
+    cjk = max(0, int(total_cjk))
+    if cjk <= 0:
+        return {
+            "totalCjk": 0,
+            "minBodyCards": 0,
+            "recommendedBodyCards": [0, 0],
+            "ratioWarnThreshold": 0.0,
+        }
+    if cjk <= 300:
+        min_cards, rec = 1, [1, 2]
+    elif cjk <= 600:
+        min_cards, rec = 2, [2, 3]
+    elif cjk <= 1000:
+        min_cards, rec = 3, [3, 5]
+    elif cjk <= 1500:
+        min_cards, rec = 4, [4, 6]
+    elif cjk <= 2500:
+        min_cards, rec = 5, [5, 8]
+    else:
+        min_cards, rec = 6, [6, 10]
+    return {
+        "totalCjk": cjk,
+        "minBodyCards": min_cards,
+        "recommendedBodyCards": rec,
+        "ratioWarnThreshold": DEFAULT_RATIO_WARN_THRESHOLD,
+    }
+
+
+def _extract_canvas_directives(prompt_text: str) -> dict[str, set[str]]:
+    """从提示词首行与显式画幅指令中提取比例、方向与像素，避免误判正文数字比或时间。"""
+    p_norm = prompt_text.replace("：", ":").replace("×", "x").replace("X", "x")
+    ratios: set[str] = set()
+    orientations: set[str] = set()
+    pixels: set[str] = set()
+
+    first_line = next((ln.strip() for ln in p_norm.splitlines() if ln.strip()), "")
+    if first_line:
+        hm = _CANVAS_HEADER_RE.match(first_line)
+        if hm:
+            header = hm.group(1)
+            for m in re.finditer(r"(?<!\d)(2\.35\s*:\s*1|16\s*:\s*9|4\s*:\s*3|3\s*:\s*2|1\s*:\s*1|2\s*:\s*3)(?!\d)", header):
+                ratios.add(re.sub(r"\s+", "", m.group(1)))
+            for word, key in _ORIENTATION_WORD_TO_KEY.items():
+                if word in header:
+                    orientations.add(key)
+
+    for m in _EXPLICIT_PIXEL_RE.finditer(p_norm):
+        pixels.add(re.sub(r"\s+", "", m.group(1)).lower())
+
+    for rx in (_DIRECTIVE_BEFORE_RATIO_RE, _DIRECTIVE_AFTER_RATIO_RE):
+        for m in rx.finditer(p_norm):
+            ratios.add(re.sub(r"\s+", "", m.group(1)))
+
+    for m in _DIRECTIVE_ORIENTATION_RE.finditer(p_norm):
+        word = m.group(1) or m.group(2)
+        if word and word in _ORIENTATION_WORD_TO_KEY:
+            orientations.add(_ORIENTATION_WORD_TO_KEY[word])
+
+    return {"ratios": ratios, "orientations": orientations, "pixels": pixels}
+
+
+def normalize_and_validate_ratio(
+    ratio_val: Any,
+    *,
+    card_type: str | None = None,
+    prompt_text: str = "",
+    split_needed: bool = False,
+    field: str = "ratio",
+) -> str:
+    """规范化并严格校验卡片画幅，确保 ratio 字段、提示词画幅指令与生图尺寸一致。"""
+    if not isinstance(ratio_val, str):
+        raise AIValidationError(f"{field} 必须为字符串。", field=field)
+    norm = re.sub(r"\s+", "", ratio_val.strip().replace("：", ":").replace("×", "x").replace("X", "x"))
+
+    if card_type == "cover":
+        if norm not in ALLOWED_COVER_RATIOS:
+            raise AIValidationError(
+                f"封面（cover）的 ratio 必须为 '2.35:1'（或横版母图 '16:9'/'3:2'），收到：{ratio_val!r}。",
+                field=field,
+            )
+        if not split_needed and prompt_text:
+            directives = _extract_canvas_directives(prompt_text)
+            bad_pixels = directives["pixels"] - {"1536x1024"}
+            bad_ratios = directives["ratios"] - {"2.35:1", "16:9", "3:2"}
+            bad_orientations = directives["orientations"] - {"landscape"}
+            if bad_pixels or bad_ratios or bad_orientations:
+                raise AIValidationError(
+                    "封面（cover）的提示词画幅指令必须为横版（2.35:1 安全区 / 16:9 或 1536x1024 母图），不能出现竖版或方形画幅指令。",
+                    field=field,
+                )
+        return "2.35:1"
+
+    if card_type == "comic":
+        if norm != "1024x2320":
+            raise AIValidationError(
+                f"四格漫画（comic）的 ratio 必须为 '1024x2320'，收到：{ratio_val!r}。",
+                field=field,
+            )
+        if not split_needed and prompt_text:
+            directives = _extract_canvas_directives(prompt_text)
+            bad_pixels = directives["pixels"] - {"1024x2320"}
+            # 漫画提示词允许写「16:9 横格」，但不能写 3:2 / 1:1 / 2:3 / 4:3 画幅指令
+            bad_ratios = directives["ratios"] - {"16:9"}
+            if bad_pixels or bad_ratios:
+                raise AIValidationError(
+                    "四格漫画（comic）的提示词画幅指令必须为 1024x2320 单列四格，不能与单图画幅冲突。",
+                    field=field,
+                )
+        return "1024x2320"
+
+    if card_type in (VALID_CARD_TYPES - {"comic"}):
+        if norm not in ALLOWED_BODY_RATIOS:
+            raise AIValidationError(
+                f"正文卡（{card_type}）的 ratio 仅允许 '3:2'（横版）、'1:1'（方形）或 '2:3'（竖版），收到：{ratio_val!r}。",
+                field=field,
+            )
+        if not split_needed and prompt_text:
+            directives = _extract_canvas_directives(prompt_text)
+            expected_orient = _EXPECTED_BODY_ORIENTATION[norm]
+            expected_pixel = _EXPECTED_BODY_PIXEL[norm]
+            bad_ratios = {r for r in directives["ratios"] if r != norm}
+            bad_orientations = {o for o in directives["orientations"] if o != expected_orient}
+            bad_pixels = {p for p in directives["pixels"] if p != expected_pixel}
+            if bad_ratios:
+                raise AIValidationError(
+                    f"ratio 为 '{norm}'，但 prompt 画幅指令中出现冲突比例 {sorted(bad_ratios)}，请保持首行画幅指令与 ratio 字段严格一致。",
+                    field=field,
+                )
+            if bad_orientations:
+                raise AIValidationError(
+                    f"ratio 为 '{norm}'，但 prompt 画幅指令中的版式方向与该比例冲突，请保持一致。",
+                    field=field,
+                )
+            if bad_pixels:
+                raise AIValidationError(
+                    f"ratio 为 '{norm}'（期望 {expected_pixel}），但 prompt 中出现冲突像素尺寸 {sorted(bad_pixels)}，请保持一致。",
+                    field=field,
+                )
+        return norm
+
+    if norm and norm not in (ALLOWED_BODY_RATIOS | ALLOWED_COVER_RATIOS | {"1024x2320"}):
+        raise AIValidationError(
+            f"不支持的画幅比例：{ratio_val!r}，请使用 '3:2'、'1:1'、'2:3'、'2.35:1' 或 '1024x2320'。",
+            field=field,
+        )
+    return norm
 
 
 def max_splits_for_cjk(cjk: int) -> int:
@@ -128,6 +326,7 @@ FULL_PLAN_SCHEMA: dict[str, Any] = {
                             "type": "object",
                             "properties": {
                                 "type": {"type": "string", "enum": sorted(VALID_CARD_TYPES)},
+                                "mode": {"type": "string", "enum": ["inline", "standalone"]},
                                 "name": {"type": "string"},
                                 "goal": {"type": "string"},
                                 "roles": {"type": "array", "items": {"type": "string"}},
@@ -136,7 +335,7 @@ FULL_PLAN_SCHEMA: dict[str, Any] = {
                                     "items": {"type": "array", "items": {"type": "string"}},
                                 },
                             },
-                            "required": ["type", "name", "goal", "roles", "copy"],
+                            "required": ["type", "mode", "name", "goal", "roles", "copy"],
                             "additionalProperties": False,
                         },
                     },
@@ -163,6 +362,18 @@ FULL_PLAN_SCHEMA: dict[str, Any] = {
     },
     "required": ["cover", "groups", "articleType", "headingReason", "headings",
                  "dividerBeforeIds", "signatureId", "ratioReason", "warnings"],
+    "additionalProperties": False,
+}
+
+PLAN_REVIEW_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "action": {"type": "string", "enum": ["keep", "replace_groups"]},
+        "groups": FULL_PLAN_SCHEMA["properties"]["groups"],
+        "ratioReason": {"type": "string"},
+        "warnings": {"type": "array", "items": {"type": "string"}},
+    },
+    "required": ["action", "groups", "ratioReason", "warnings"],
     "additionalProperties": False,
 }
 
@@ -396,8 +607,6 @@ def validate_full_plan(
     doc_node_order: list[str],
     pair_cjk_map: dict[str, int] | None = None,
     structure: list[dict[str, Any]] | None = None,
-    min_ratio: float = 0.35,
-    max_ratio: float = 0.65,
 ) -> dict[str, Any]:
     if not isinstance(data, dict):
         raise AIValidationError("返回顶层必须为 JSON 对象。", field="root")
@@ -480,6 +689,17 @@ def validate_full_plan(
             ctype = card.get("type")
             if not isinstance(ctype, str) or ctype not in VALID_CARD_TYPES:
                 raise AIValidationError(f"groups[{g_idx}].cards[{c_idx}].type 非法：{ctype}", field="groups.cards.type")
+            raw_mode = card.get("mode")
+            if raw_mode is None or (isinstance(raw_mode, str) and not raw_mode.strip()):
+                card["mode"] = "inline"
+                data.setdefault("_compatEvents", []).append(
+                    f"groups[{g_idx}].cards[{c_idx}].mode_missing_defaulted_inline"
+                )
+            elif not isinstance(raw_mode, str) or raw_mode not in VALID_VISUAL_MODES:
+                raise AIValidationError(
+                    f"groups[{g_idx}].cards[{c_idx}].mode 非法：{raw_mode!r}，仅允许 'inline' 或 'standalone'。",
+                    field="groups.cards.mode",
+                )
             for str_f in ("name", "goal"):
                 if str_f in card and card[str_f] is not None and not isinstance(card[str_f], str):
                     raise AIValidationError(
@@ -496,21 +716,99 @@ def validate_full_plan(
             if "copy" in card:
                 card["copy"] = _validate_copy_pairs(card.get("copy"), field="groups.cards.copy")
 
-    if pair_cjk_map:
-        total_cjk = sum(max(0, int(v)) for v in pair_cjk_map.values())
-        max_single = max((max(0, int(v)) for v in pair_cjk_map.values()), default=0)
-        if total_cjk >= 400 and len(pair_cjk_map) >= 4 and max_single <= total_cjk * 0.45:
-            converted_cjk = sum(max(0, int(pair_cjk_map.get(sid, 0))) for sid in used_pairs)
-            ratio = converted_cjk / total_cjk
-            if not min_ratio <= ratio <= max_ratio:
-                reason = data.get("ratioReason")
-                if not isinstance(reason, str) or not reason.strip():
-                    direction = "偏低" if ratio < min_ratio else "过高"
+    # 复查提示：单组多卡与相邻无正文过渡的连续大图（含仅隔标题）均记入 warnings，不触发重试
+    sid_to_group: dict[str, int] = {}
+    group_has_after: dict[int, bool] = {}
+    for g_idx, grp in enumerate(groups):
+        after = grp.get("after") or []
+        group_has_after[g_idx] = bool(after and after[0].strip())
+        for sid in grp["sourceIds"]:
+            sid_to_group[sid] = g_idx
+        if len(grp["cards"]) >= 2:
+            data.setdefault("warnings", []).append(
+                f"图组 {g_idx + 1} 规划了 {len(grp['cards'])} 张卡片，请复查各图是否分别增加新信息并控制阅读高度。"
+            )
+
+    if len(groups) >= 2:
+        struct_kind = {str(b.get("id")): str(b.get("kind")) for b in (structure or []) if isinstance(b, dict)}
+        seen_groups: set[int] = set()
+        prev_slot_state = "none"  # "none" | "text" | "group_no_after" | "group_with_after"
+        has_adjacent_groups = False
+        for nid in doc_node_order:
+            if nid in sid_to_group:
+                g_idx = sid_to_group[nid]
+                if g_idx in seen_groups:
+                    continue
+                seen_groups.add(g_idx)
+                if prev_slot_state == "group_no_after":
+                    has_adjacent_groups = True
+                    break
+                prev_slot_state = "group_with_after" if group_has_after[g_idx] else "group_no_after"
+            elif struct_kind.get(nid) in ("bilingualHeading", "horizontalRule"):
+                # 章节标题与分隔线不打断连续大图判定（隔着标题的连续大图同样纳入复查）
+                continue
+            else:
+                prev_slot_state = "text"
+        if has_adjacent_groups:
+            data.setdefault("warnings", []).append(
+                "存在相邻配图组之间缺少正文过渡（直接相连或仅隔章节标题），建议复查是否需要缩小替换范围或改用 3:2 横图。"
+            )
+
+    if pair_cjk_map is not None:
+        convertible_cjk = sum(max(0, int(pair_cjk_map.get(sid, 0))) for sid in ordered_pair_ids)
+        total_body_cards = sum(len(grp["cards"]) for grp in groups)
+        if not ordered_pair_ids or convertible_cjk <= 0:
+            if total_body_cards == 0:
+                data.setdefault("warnings", []).append("全文均为受保护块或无可转图中文内容，已跳过配图数量检查。")
+        else:
+            budget = compute_plan_budget(convertible_cjk)
+            min_cards = int(budget["minBodyCards"])
+            warn_ratio = float(budget["ratioWarnThreshold"])
+
+            if total_body_cards == 0:
+                raise AIValidationError(
+                    f"当前稿件含 {convertible_cjk} 个可转图汉字（分档最少建议 {min_cards} 张正文配图），不能规划 0 张正文配图；"
+                    "请挑选最能帮助理解的核心对照、流程或关系段落生成配图。",
+                    field="groups",
+                )
+            if total_body_cards < min_cards:
+                reason = str(data.get("ratioReason") or "").strip()
+                if not reason:
                     raise AIValidationError(
-                        f"转图正文占比{direction}（{ratio:.0%}）。请在 ratioReason 解释选段依据或调整配图范围。",
+                        f"正文配图张数低于篇幅下限（当前 {total_body_cards} 张，{convertible_cjk} 字分档最少 {min_cards} 张）。"
+                        "请补充能帮助理解的配图，或在 ratioReason 中说明少图原因。",
                         field="ratioReason",
                     )
-                data.setdefault("warnings", []).append(f"转图占比 {ratio:.0%}，规划依据：{reason.strip()}")
+                data.setdefault("warnings", []).append(
+                    f"正文配图 {total_body_cards} 张（低于 {convertible_cjk} 字分档下限 {min_cards} 张），少图依据：{reason}"
+                )
+
+            converted_cjk = sum(max(0, int(pair_cjk_map.get(sid, 0))) for sid in used_pairs)
+            ratio = converted_cjk / convertible_cjk
+            if ratio < warn_ratio:
+                data.setdefault("warnings", []).append(
+                    f"正文替换占比 {ratio:.0%}（低于 {warn_ratio:.0%} 提醒线，当前 {total_body_cards} 张正文卡），建议复查是否存在整屏纯文字区间。"
+                )
+    return data
+
+
+def validate_plan_review(data: dict[str, Any]) -> dict[str, Any]:
+    """校验条件复审返回对象的结构（不执行全文替换，仅校验 action / groups / ratioReason / warnings）。"""
+    if not isinstance(data, dict):
+        raise AIValidationError("复审返回顶层必须为 JSON 对象。", field="root")
+    _validate_warnings(data)
+    action = data.get("action")
+    if action not in {"keep", "replace_groups"}:
+        raise AIValidationError(f"复审 action 必须为 'keep' 或 'replace_groups'，收到：{action!r}。", field="action")
+    ratio_reason = data.get("ratioReason", "")
+    if ratio_reason is not None and not isinstance(ratio_reason, str):
+        raise AIValidationError("ratioReason 必须为字符串。", field="ratioReason")
+    data["ratioReason"] = (ratio_reason or "").strip()
+    groups = data.get("groups")
+    if not isinstance(groups, list):
+        raise AIValidationError("复审 groups 必须为数组。", field="groups")
+    if action == "replace_groups" and not groups:
+        raise AIValidationError("action 为 replace_groups 时 groups 不能为空。", field="groups")
     return data
 
 
@@ -518,6 +816,7 @@ def validate_card_prompt(
     data: dict[str, Any],
     *,
     available_refs: set[str],
+    card_type: str | None = None,
 ) -> dict[str, Any]:
     if not isinstance(data, dict):
         raise AIValidationError("返回顶层必须为 JSON 对象。", field="root")
@@ -531,11 +830,20 @@ def validate_card_prompt(
         data["copy"] = _validate_copy_pairs(data.get("copy"), field="copy")
 
     prompt_text = str(data.get("prompt") or "").strip()
-    if not prompt_text and not data.get("splitNeeded"):
+    split_needed = bool(data.get("splitNeeded"))
+    if not prompt_text and not split_needed:
         raise AIValidationError("splitNeeded 为 false 时 prompt 不能为空。", field="prompt")
     for phrase in FORBIDDEN_PROMPT_PHRASES:
         if phrase in prompt_text:
             raise AIValidationError(f"prompt 中禁止出现「{phrase}」，请把约束直接写入提示词本身。", field="prompt")
+    if not split_needed or str(data.get("ratio") or "").strip():
+        data["ratio"] = normalize_and_validate_ratio(
+            data.get("ratio") or "",
+            card_type=card_type,
+            prompt_text=prompt_text,
+            split_needed=split_needed,
+            field="ratio",
+        )
     ref_ids = _validate_str_list(data.get("refIds"), field="refIds")
     invalid_refs = [r for r in ref_ids if r not in available_refs]
     if invalid_refs:
@@ -548,6 +856,7 @@ def validate_card_revise(
     *,
     expected_target_id: str,
     available_refs: set[str],
+    expected_card_type: str | None = None,
 ) -> dict[str, Any]:
     if not isinstance(data, dict):
         raise AIValidationError("返回顶层必须为 JSON 对象。", field="root")
@@ -566,7 +875,11 @@ def validate_card_revise(
         ctype = rep.get("cardType")
         if ctype is not None and (not isinstance(ctype, str) or ctype not in (VALID_CARD_TYPES | {"cover"})):
             raise AIValidationError(f"replacement.cardType 非法：{ctype}", field="replacement.cardType")
-        validate_card_prompt(
+        if expected_card_type == "cover" and ctype != "cover":
+            raise AIValidationError("封面卡片修改后 cardType 必须保持为 'cover'。", field="replacement.cardType")
+        if expected_card_type and expected_card_type != "cover" and ctype == "cover":
+            raise AIValidationError("正文卡片修改后不能改为封面（cover）。", field="replacement.cardType")
+        validated_rep = validate_card_prompt(
             {
                 "summary": rep.get("summary", ""),
                 "captionZh": rep.get("captionZh", ""),
@@ -578,5 +891,7 @@ def validate_card_revise(
                 "splitNeeded": rep.get("splitNeeded", False),
             },
             available_refs=available_refs,
+            card_type=ctype or expected_card_type,
         )
+        rep["ratio"] = validated_rep["ratio"]
     return data

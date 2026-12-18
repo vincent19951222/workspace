@@ -374,10 +374,323 @@ def _standalone_title(blocks: list[dict[str, Any]]) -> str:
     return line
 
 
+def _format_gfm_table(rows: list[list[str]]) -> str:
+    max_cols = max(len(r) for r in rows)
+    def fmt_row(cells: list[str]) -> str:
+        padded = [c.strip().replace("|", "\\|") for c in cells[:max_cols]]
+        while len(padded) < max_cols:
+            padded.append("")
+        return f"| {' | '.join(padded)} |"
+
+    sep = f"| {' | '.join('---' for _ in range(max_cols))} |"
+    return "\n".join([fmt_row(rows[0]), sep, *[fmt_row(r) for r in rows[1:]]])
+
+
+_GLUED_SEQ_ID_SUFFIX_RE = re.compile(r"^(.*?)((?:0\d{2}))$")
+_GLUED_TIME_SUFFIX_RE = re.compile(r"^(.*?)(\d{2}:\d{2})$")
+
+
+def _try_split_glued_tsv_line(line: str) -> str | None:
+    """保守拆分丢失行换行的单行粘连 TSV 表格（仅在存在严格等距递增编号或时间边界时生效）。"""
+    if "\t" not in line or line.count("\t") < 3:
+        return None
+
+    # 若首列之前粘连了中文引导句（以 。/： 结尾），先拆分引导句
+    prefix = ""
+    table_part = line.strip()
+    first_tab = table_part.find("\t")
+    if first_tab > 0:
+        head_seg = table_part[:first_tab]
+        m_intro = re.match(r"^(.+?[。！？!?])\s*([^\s。！？!?].*)$", head_seg)
+        if m_intro:
+            prefix = m_intro.group(1).strip()
+            table_part = m_intro.group(2) + table_part[first_tab:]
+
+    tokens = table_part.split("\t")
+    if len(tokens) < 4:
+        return None
+
+    for kind, pattern in (("seq", _GLUED_SEQ_ID_SUFFIX_RE), ("time", _GLUED_TIME_SUFFIX_RE)):
+        matches: list[tuple[int, str, str]] = []
+        for idx in range(1, len(tokens) - 1):
+            m = pattern.match(tokens[idx].strip())
+            if m and m.group(1).strip():
+                matches.append((idx, m.group(1).strip(), m.group(2)))
+        if len(matches) < 2:
+            continue
+
+        # 校验边界下标是否构成严格等差数列 step, 2*step, ..., m*step，且总 token 数精确匹配
+        step = matches[0][0]
+        if step < 1:
+            continue
+        expected_indices = [step * (k + 1) for k in range(len(matches))]
+        if [m[0] for m in matches] != expected_indices:
+            continue
+        if len(tokens) != step * (len(matches) + 1) + 1:
+            continue
+
+        # 校验编号/时间单调递增，避免误拆普通含数字文本
+        keys = [m[2] for m in matches]
+        if kind == "seq":
+            nums = [int(k) for k in keys]
+            if any(nums[i] >= nums[i + 1] for i in range(len(nums) - 1)):
+                continue
+        else:
+            if any(keys[i] >= keys[i + 1] for i in range(len(keys) - 1)):
+                continue
+
+        # 重建规范二维表：共 len(matches) + 1 行（含表头），每行 step + 1 列
+        match_by_idx = {idx: (left, row_key) for idx, left, row_key in matches}
+        rows: list[list[str]] = []
+        cur_row: list[str] = [tokens[0].strip()]
+        for idx in range(1, len(tokens)):
+            if idx in match_by_idx:
+                left, row_key = match_by_idx[idx]
+                cur_row.append(left)
+                rows.append(cur_row)
+                cur_row = [row_key]
+            else:
+                cur_row.append(tokens[idx].strip())
+        if cur_row:
+            rows.append(cur_row)
+
+        if len(rows) >= 3 and len({len(r) for r in rows}) == 1 and len(rows[0]) >= 2:
+            md_table = _format_gfm_table(rows)
+            if prefix:
+                return f"{prefix}\n\n{md_table}"
+            return md_table
+    return None
+
+
+_GLUED_SECTION_MARKER_RE = re.compile(r"([。！？!?][”’」』）)\]]*)\s*((?:0\d|[1-9]\d?)\s*[｜|]\s*)")
+_SECTION_QMARK_SPLIT_RE = re.compile(r"^((?:0\d|[1-9]\d?)\s*[｜|]\s*[^。！？!?\n]{2,36}[？?！!])\s*(\S.*)$")
+_STANDALONE_NUM_SECTION_RE = re.compile(r"^(?:0\d|[1-9]\d?)\s*[｜|]\s*[^。；;：:\n]{2,36}(?<![，,、])$")
+
+_GLUED_SQL_RE = re.compile(
+    r"(SELECT\s+[^;\n]{1,120}?FROM\s+[^;\n]{1,120}?(?:WHERE\s+[^;\n]{1,220}?)?;)",
+    re.I,
+)
+_SQL_MISSING_SPACE_RE = re.compile(
+    r"(?<=[^\s(])(FROM|WHERE|AND|OR|ORDER\s+BY|GROUP\s+BY|HAVING|LIMIT)\b",
+    re.I,
+)
+_SQL_CLAUSE_BREAK_RE = re.compile(
+    r"\s+(FROM|WHERE|AND|OR|ORDER\s+BY|GROUP\s+BY|HAVING|LIMIT)\b",
+    re.I,
+)
+
+
+def _try_extract_glued_sql(line: str) -> str | None:
+    """仅对明显粘连的单行 SQL（与中文正文粘连或关键字缺空格）拆分为 ```sql 受保护代码块。"""
+    if "`" in line or "SELECT" not in line.upper():
+        return None
+    m = _GLUED_SQL_RE.search(line)
+    if not m:
+        return None
+    sql_raw = m.group(1).strip()
+    before = line[: m.start()].strip()
+    after = line[m.end() :].strip()
+    has_missing_space = bool(_SQL_MISSING_SPACE_RE.search(sql_raw))
+    is_glued_to_prose = bool((before and _has_cjk(before)) or (after and _has_cjk(after)))
+    if not (has_missing_space or is_glued_to_prose):
+        return None
+
+    sql_fmt = _SQL_MISSING_SPACE_RE.sub(r"\n\1", sql_raw)
+    sql_fmt = _SQL_CLAUSE_BREAK_RE.sub(r"\n\1", sql_fmt)
+    sql_fmt = "\n".join(part.strip() for part in sql_fmt.split("\n") if part.strip())
+
+    parts: list[str] = []
+    if before:
+        parts.append(before)
+    parts.append(f"```sql\n{sql_fmt}\n```")
+    if after:
+        parts.append(after)
+    return "\n\n".join(parts)
+
+
+def _split_glued_sections_in_line(line: str) -> list[str]:
+    """拆分句末标点后紧贴的编号章节（如 `。01｜...？正文`），无标点时不强行猜切。"""
+    stripped = line.strip()
+    if not stripped or stripped.startswith(("#", "|", ">", "```")):
+        return [line]
+
+    chunks: list[str] = []
+    rest = stripped
+    while True:
+        m = _GLUED_SECTION_MARKER_RE.search(rest)
+        if not m:
+            break
+        left = rest[: m.end(1)].strip()
+        if left:
+            chunks.append(left)
+        rest = rest[m.start(2) :].strip()
+    if rest:
+        chunks.append(rest)
+
+    if len(chunks) == 1:
+        # 检查是否原本就以 `01｜...？正文` 开头
+        m_q = _SECTION_QMARK_SPLIT_RE.match(chunks[0])
+        if m_q:
+            return [f"## {m_q.group(1).strip()}", "", m_q.group(2).strip()]
+        return [line]
+
+    out: list[str] = []
+    for idx, ch in enumerate(chunks):
+        if idx > 0:
+            out.append("")
+        m_q = _SECTION_QMARK_SPLIT_RE.match(ch)
+        if m_q:
+            out.append(f"## {m_q.group(1).strip()}")
+            out.append("")
+            out.append(m_q.group(2).strip())
+        elif _STANDALONE_NUM_SECTION_RE.match(ch):
+            out.append(f"## {ch}")
+        else:
+            out.append(ch)
+    return out
+
+
+def recover_single_paragraph_breaks(doc: dict[str, Any], title: str) -> bool:
+    """排版前复用导入规则，只恢复唯一纯中文正文块中可信的作者换行。"""
+    content = doc.get("content") or []
+    pairs = [node for node in content if node.get("type") == "bilingualPair"]
+    if len(pairs) != 1:
+        return False
+    pair = pairs[0]
+    attrs = pair.get("attrs") or {}
+    if attrs.get("tag", "p") != "p" or attrs.get("userEdited") or attrs.get("enReady") or attrs.get("proseNote"):
+        return False
+    children = pair.get("content") or []
+    if len(children) != 2 or children[1].get("content"):
+        return False
+    nodes = children[0].get("content") or []
+    if any(n.get("type") not in ("text", "hardBreak") or n.get("marks") for n in nodes):
+        return False
+    text = "".join("\n" if n["type"] == "hardBreak" else n["text"] for n in nodes)
+    paragraphs = _split_single_newline_chinese_paragraphs(text.split("\n"))
+    if not paragraphs:
+        return False
+    if paragraphs[0] == title.strip() and _looks_like_plain_title_line(paragraphs[0]):
+        paragraphs = paragraphs[1:]
+    if len(paragraphs) < 2:
+        return False
+
+    # 已导入的纯文本不能再次按 Markdown 解读。只将清单内部的换行还原为 hardBreak。
+    parts = []
+    for paragraph in paragraphs:
+        inline = []
+        for line in paragraph.split("\n"):
+            if inline:
+                inline.append({"type": "hardBreak"})
+            inline.append({"type": "text", "text": line})
+        part = make_bilingual_pair(inline, pair_id=attrs["pairId"] if not parts else None)
+        part["attrs"]["originPairId"] = attrs["pairId"]
+        parts.append(part)
+    index = content.index(pair)
+    content[index:index + 1] = parts
+    return True
+
+
+def _normalize_pasted_plain_text(normalized: str) -> str:
+    """对丢失富文本结构的纯文本做保守预纠偏：TSV 表格、粘连编号章节与粘连单行 SQL。"""
+    raw_lines = normalized.split("\n")
+    pass1: list[str] = []
+    in_fence = False
+    i = 0
+    total = len(raw_lines)
+
+    while i < total:
+        line = raw_lines[i]
+        stripped = line.strip()
+        if stripped.startswith("```"):
+            in_fence = not in_fence
+            pass1.append(line)
+            i += 1
+            continue
+        if in_fence:
+            pass1.append(line)
+            i += 1
+            continue
+
+        # 1. 多行 Tab 分隔表格（Excel / 飞书 / 网页复制）
+        if "\t" in line and not stripped.startswith("|"):
+            j = i
+            tsv_rows: list[list[str]] = []
+            while j < total and raw_lines[j].strip() and "\t" in raw_lines[j] and not raw_lines[j].strip().startswith("|"):
+                tsv_rows.append([c.strip() for c in raw_lines[j].split("\t")])
+                j += 1
+            if len(tsv_rows) >= 2:
+                col_counts = {len(r) for r in tsv_rows}
+                max_c = max(col_counts)
+                min_c = min(col_counts)
+                if max_c >= 2 and (max_c - min_c) <= 1:
+                    if pass1 and pass1[-1].strip():
+                        pass1.append("")
+                    pass1.extend(_format_gfm_table(tsv_rows).split("\n"))
+                    pass1.append("")
+                    i = j
+                    continue
+
+            # 2. 单行粘连顺序编号 / 时间戳 TSV 表格
+            split_tbl = _try_split_glued_tsv_line(line)
+            if split_tbl is not None:
+                if pass1 and pass1[-1].strip():
+                    pass1.append("")
+                pass1.extend(split_tbl.split("\n"))
+                pass1.append("")
+                i += 1
+                continue
+
+        # 3. 句末紧贴的编号章节（如 `。01｜如果没有数据库，会发生什么？想象一下`）
+        sec_lines = _split_glued_sections_in_line(line)
+        for seg in sec_lines:
+            # 4. 明显粘连的单行 SQL（如 `写。SELECT *FROM 项目表WHERE ...;看起来`）
+            sql_block = _try_extract_glued_sql(seg)
+            if sql_block is not None:
+                if pass1 and pass1[-1].strip():
+                    pass1.append("")
+                pass1.extend(sql_block.split("\n"))
+                pass1.append("")
+            else:
+                pass1.append(seg)
+        i += 1
+
+    # 5. 若全文存在 >= 2 处编号章节（含已提升的 ## 01｜... 与独立行 03｜...），把剩余独立编号标题行也统一升为 ##
+    in_fence = False
+    num_section_count = 0
+    for ln in pass1:
+        s = ln.strip()
+        if s.startswith("```"):
+            in_fence = not in_fence
+            continue
+        if in_fence:
+            continue
+        if re.match(r"^##\s+(?:0\d|[1-9]\d?)\s*[｜|]", s) or _STANDALONE_NUM_SECTION_RE.match(s):
+            num_section_count += 1
+
+    if num_section_count >= 2:
+        in_fence = False
+        pass2: list[str] = []
+        for ln in pass1:
+            s = ln.strip()
+            if s.startswith("```"):
+                in_fence = not in_fence
+                pass2.append(ln)
+                continue
+            if not in_fence and _STANDALONE_NUM_SECTION_RE.match(s):
+                pass2.append(f"## {s}")
+            else:
+                pass2.append(ln)
+        pass1 = pass2
+
+    return "\n".join(pass1)
+
+
 def parse_markdown_text(raw_text: str, *, title_override: str | None = None) -> ImportResult:
-    normalized = raw_text.replace("\r\n", "\n").replace("\r", "\n").lstrip("\ufeff")
-    if not normalized.strip():
+    original_text = raw_text.replace("\r\n", "\n").replace("\r", "\n").lstrip("\ufeff")
+    if not original_text.strip():
         raise ImportErrorDetail("EMPTY_INPUT", "正文内容为空，请粘贴中文稿或上传非空文件。")
+    normalized = _normalize_pasted_plain_text(original_text)
 
     lines = normalized.split("\n")
     blocks: list[dict[str, Any]] = []
@@ -648,7 +961,7 @@ def parse_markdown_text(raw_text: str, *, title_override: str | None = None) -> 
         title=final_title,
         title_en=extracted_title_en,
         document=doc,
-        raw_text=normalized,
+        raw_text=original_text,
         warnings=warnings,
         missing_images=missing_images,
         snippet=_extract_plain_snippet(blocks, limit=120),

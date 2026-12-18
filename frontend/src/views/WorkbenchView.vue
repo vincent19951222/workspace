@@ -9,6 +9,7 @@ import ConvertModal from "@/components/ConvertModal.vue";
 import DiffCompareModal from "@/components/DiffCompareModal.vue";
 import DrawDrawer from "@/components/DrawDrawer.vue";
 import PreflightModal from "@/components/PreflightModal.vue";
+import RawInputModal from "@/components/RawInputModal.vue";
 import RecoveryModal from "@/components/RecoveryModal.vue";
 import type { WorkbenchEditorBus } from "@/components/FigureGroupNodeView.vue";
 import { api, ApiError } from "@/api/client";
@@ -23,14 +24,18 @@ import {
 } from "@/editor/extensions";
 import { useCardSuggestStore } from "@/stores/cardSuggest";
 import { useUiStore } from "@/stores/ui";
+import { deriveArticleStage, type StageKey } from "@/utils/articleStage";
 import type {
   ArticleDetail,
   ArticleDiffResponse,
   CardImageGeneration,
   CardItem,
+  CardProgressState,
   JobStatusResponse,
   PreviewResponse,
 } from "@/types/workbench";
+
+const LAST_OPENED_ARTICLE_KEY = "hitWorkbenchLastArticleId";
 
 const route = useRoute();
 const router = useRouter();
@@ -44,6 +49,9 @@ const loading = ref(true);
 const saveStatus = ref<"saved" | "saving" | "conflict" | "error">("saved");
 const conflictMessage = ref("");
 const mobileTab = ref<"edit" | "preview">("edit");
+const previewExpanded = ref(false);
+const previewLoading = ref(false);
+const previewError = ref("");
 const moreOpen = ref(false);
 const cardNavOpen = ref(false);
 const startingAi = ref(false);
@@ -55,10 +63,14 @@ const authorInput = ref("");
 const editorViewMode = ref<EditorViewMode>("zh");
 const expandedPairIds = ref<Set<string>>(new Set());
 const editorScrollRef = ref<HTMLElement | null>(null);
+const phoneViewportRef = ref<HTMLElement | null>(null);
 const titleInputRef = ref<HTMLTextAreaElement | null>(null);
 const titleEnInputRef = ref<HTMLTextAreaElement | null>(null);
 const authorInputRef = ref<HTMLInputElement | null>(null);
 let loadedArticleId = "";
+let previewRequestSeq = 0;
+let savedEditorScrollTop = 0;
+let savedPhoneScrollTop = 0;
 
 function readArticleViewMode(articleId: string): EditorViewMode {
   try {
@@ -95,8 +107,31 @@ function handleAuthorInput() {
   scheduleSave();
 }
 
+function togglePreviewExpanded(next?: boolean) {
+  const target = typeof next === "boolean" ? next : !previewExpanded.value;
+  if (target === previewExpanded.value) return;
+  if (target) {
+    savedEditorScrollTop = editorScrollRef.value?.scrollTop ?? 0;
+    savedPhoneScrollTop = phoneViewportRef.value?.scrollTop ?? 0;
+  } else {
+    savedPhoneScrollTop = phoneViewportRef.value?.scrollTop ?? 0;
+  }
+  previewExpanded.value = target;
+  void nextTick(() => {
+    if (phoneViewportRef.value) {
+      phoneViewportRef.value.scrollTop = savedPhoneScrollTop;
+    }
+    if (!target && editorScrollRef.value) {
+      editorScrollRef.value.scrollTop = savedEditorScrollTop;
+    }
+  });
+}
+
 function focusAuthorInput() {
   if (showAgentOverlay.value) return;
+  if (previewExpanded.value) {
+    togglePreviewExpanded(false);
+  }
   mobileTab.value = "edit";
   nextTick(() => {
     const el = authorInputRef.value;
@@ -250,23 +285,34 @@ function onViewModeKeydown(e: KeyboardEvent) {
 // Drawer / Modals
 const flashingCardId = ref<string | null>(null);
 const drawCardId = ref<string | null>(null);
+const returnToPreflight = ref(false);
 const showRecovery = ref(false);
 const showPreflight = ref(false);
+let pointerLockedStage: StageKey | null = null;
 const showDiffModal = ref(false);
+const showRawInputModal = ref(false);
 const showDoneSummary = ref(false);
 const doneDiffStats = ref<ArticleDiffResponse["stats"] | null>(null);
 const overlayDismissedJobId = ref<string | null>(null);
+const appliedLayoutByJob = ref<Record<string, number>>({});
+const unlockToastedJobId = ref<string | null>(null);
 const jobPollFailed = ref(false);
 const refreshingJobStatus = ref(false);
 const articleRefreshFailed = ref(false);
+const layoutSyncFailed = ref(false);
+const syncingLayoutArticle = ref(false);
 const completedSyncFailed = ref(false);
-const reloadingArticle = ref(false);
+const stage2CardsExpanded = ref(false);
+const stage2StepsExpanded = ref(false);
+const pacingPanelExpanded = ref(false);
 const convertDialog = ref<{ pairIds: string[]; previewLines: { zh: string; en: string }[] } | null>(null);
 const convertBusy = ref(false);
 
 let saveTimer: number | undefined;
 let jobPollTimer: number | undefined;
 let jobPollErrorCount = 0;
+let pollRequestSeq = 0;
+let loadRequestSeq = 0;
 let imageGenPollTimer: number | undefined;
 let applyingRemoteDoc = false;
 
@@ -304,10 +350,31 @@ const cardNavFailedCount = computed(
   () => allActiveCards.value.filter((c) => cardProgressState(c) === "failed").length,
 );
 
-const cardNavTone = computed<"generating" | "failed" | "pending-adopt" | "adopted" | "idle">(() => {
+const cardNavStaleCount = computed(
+  () => allActiveCards.value.filter((c) => cardProgressState(c) === "stale").length,
+);
+
+const cardNavMissingCount = computed(
+  () => allActiveCards.value.filter((c) => cardProgressState(c) === "pending").length,
+);
+
+const missingOriginalCount = computed(() => {
+  const nodes = (article.value?.document as { content?: Record<string, unknown>[] } | undefined)?.content || [];
+  let count = 0;
+  for (const n of nodes) {
+    if (n.type === "originalImage") {
+      const attrs = (n.attrs || {}) as Record<string, unknown>;
+      if (!attrs.assetId || attrs.missing === true) count += 1;
+    }
+  }
+  return count;
+});
+
+const cardNavTone = computed<"generating" | "failed" | "pending-adopt" | "stale" | "adopted" | "idle">(() => {
   if (cardNavGeneratingCount.value > 0) return "generating";
   if (cardNavFailedCount.value > 0) return "failed";
   if (cardNavPendingAdoptCount.value > 0) return "pending-adopt";
+  if (cardNavStaleCount.value > 0) return "stale";
   if (allActiveCards.value.length > 0 && coverReadyCount.value + bodyReadyCount.value === allActiveCards.value.length) {
     return "adopted";
   }
@@ -325,6 +392,8 @@ const eligibleBatchGenCount = computed(
   () =>
     allActiveCards.value.filter((c) => {
       if (!c.prompt?.trim()) return false;
+      const jmeta = jobStatus.value && !jobStatus.value.invalidated ? jobStatus.value.cards?.[c.id] : undefined;
+      if (jmeta && jmeta.status !== "done") return false;
       if (c.state === "adopted" && c.imageUrl) return false;
       const g = c.latestGeneration;
       if (g && (g.status === "queued" || g.status === "running" || g.isPendingAdopt)) return false;
@@ -414,71 +483,438 @@ const hasAiLayout = computed(() => {
 const isAiTranslating = computed(() => isAiRunning.value && jobStatus.value?.stage === "translate");
 const isAiPlanning = computed(() => isAiRunning.value && jobStatus.value?.stage === "plan");
 
+function isLayoutUnlockedForJob(js: JobStatusResponse | null): boolean {
+  if (!js || !article.value) return false;
+  const routeArticleId = String(route.params.id || "");
+  if (js.invalidated || js.articleId !== article.value.id || routeArticleId !== article.value.id) {
+    return false;
+  }
+  if (saveStatus.value === "conflict") return false;
+  const appliedRev = appliedLayoutByJob.value[js.id];
+  if (js.planDone !== undefined || js.layoutRevision !== undefined) {
+    if (!js.planDone) return false;
+    const targetRev = js.layoutRevision ?? 0;
+    return appliedRev !== undefined && appliedRev >= targetRev;
+  }
+  // 兼容旧任务 JSON（缺少 planDone / layoutRevision 字段）
+  return (js.stage === "cards" || js.stage === "done") && appliedRev !== undefined;
+}
+
 const showAgentOverlay = computed(() => {
   const js = jobStatus.value;
-  if (!js || js.invalidated || js.status === "completed" || js.status === "cancelled") return false;
+  if (!js || js.invalidated || js.status === "cancelled") return false;
   if (overlayDismissedJobId.value === js.id) return false;
-  return js.stage === "translate" || js.stage === "plan";
+  if (js.status === "completed") {
+    return !isLayoutUnlockedForJob(js);
+  }
+  return !isLayoutUnlockedForJob(js);
+});
+
+const isLayoutLocked = computed(() => {
+  const js = jobStatus.value;
+  if (!js || js.invalidated || js.status === "cancelled") return false;
+  if (js.status !== "queued" && js.status !== "running") return false;
+  return !isLayoutUnlockedForJob(js);
+});
+
+const workbenchStage = computed(() => {
+  const lp = article.value?.latestPush || null;
+  const activeJs = jobStatus.value && !jobStatus.value.invalidated ? jobStatus.value : null;
+  return deriveArticleStage({
+    hasLayout: hasAiLayout.value,
+    coverReady: coverReadyCount.value,
+    bodyReady: bodyReadyCount.value,
+    bodyTotal: bodyCards.value.length,
+    pendingAdoptCount: cardNavPendingAdoptCount.value,
+    generatingCount: cardNavGeneratingCount.value,
+    failedCount: cardNavFailedCount.value,
+    staleCount: cardNavStaleCount.value,
+    missingCardCount: cardNavMissingCount.value,
+    missingOriginalCount: missingOriginalCount.value,
+    activeJobStatus: activeJs?.status ?? null,
+    activeJobStage: activeJs?.stage ?? null,
+    activeJobLocked: isLayoutLocked.value,
+    latestPushStatus: lp?.status ?? null,
+    lastVerifiedPushAt: lp?.status === "verified" ? lp.updatedAt : null,
+    aiConfigured: Boolean(ui.auth.aiConfigured),
+  });
+});
+
+function lockStagePointerDown() {
+  pointerLockedStage = workbenchStage.value.key;
+}
+
+function clearStagePointerLock() {
+  pointerLockedStage = null;
+}
+
+function findCardByPriority(states: CardProgressState[]): CardItem | null {
+  for (const st of states) {
+    const found = allActiveCards.value.find((c) => cardProgressState(c) === st);
+    if (found) return found;
+  }
+  return null;
+}
+
+function handleStagePrimaryAction() {
+  if (!article.value) return;
+  const stageKey = pointerLockedStage ?? workbenchStage.value.key;
+  pointerLockedStage = null;
+
+  if (stageKey === "wechat_check" || stageKey === "ready") {
+    void openPreflight();
+    return;
+  }
+  if (stageKey === "layout_locked") {
+    overlayDismissedJobId.value = null;
+    return;
+  }
+  if (stageKey === "review") {
+    const target = findCardByPriority(["pending-adopt"]);
+    if (target) {
+      openDrawerForCard(target);
+      return;
+    }
+  }
+  if (stageKey === "failed") {
+    const target = findCardByPriority(["failed"]);
+    if (target) {
+      openDrawerForCard(target);
+      return;
+    }
+  }
+  if (stageKey === "stale") {
+    const target = findCardByPriority(["stale"]);
+    if (target) {
+      openDrawerForCard(target);
+      return;
+    }
+  }
+  if (stageKey === "generating") {
+    const target = findCardByPriority(["generating"]);
+    if (target) {
+      openDrawerForCard(target);
+      return;
+    }
+  }
+  if (stageKey === "layout_stage2") {
+    stage2CardsExpanded.value = true;
+    editorScrollRef.value?.scrollTo({ top: 0, behavior: "smooth" });
+    return;
+  }
+  if (stageKey === "raw") {
+    if (ui.auth.aiConfigured) {
+      void startAiAutoLayout();
+      return;
+    }
+    const target = findCardByPriority(["pending"]) || coverCard.value;
+    if (target) {
+      openDrawerForCard(target);
+      return;
+    }
+  }
+  if (stageKey === "missing") {
+    const target = findCardByPriority(["pending", "stale", "failed"]);
+    if (target) {
+      openDrawerForCard(target);
+      return;
+    }
+    void openPreflight();
+    return;
+  }
+  void openPreflight();
+}
+
+function handleCloseDrawDrawer() {
+  drawCardId.value = null;
+  if (returnToPreflight.value) {
+    returnToPreflight.value = false;
+    showPreflight.value = true;
+  }
+}
+
+function handleRestoredInDrawer(a: ArticleDetail) {
+  drawCardId.value = null;
+  applyArticleState(a, true);
+  if (returnToPreflight.value) {
+    returnToPreflight.value = false;
+    showPreflight.value = true;
+  }
+}
+
+function handlePreflightOpenDraw(card: CardItem) {
+  returnToPreflight.value = true;
+  showPreflight.value = false;
+  drawCardId.value = card.id;
+}
+
+function handlePreflightFocusEditor(target: "title" | "body") {
+  showPreflight.value = false;
+  if (previewExpanded.value) {
+    togglePreviewExpanded(false);
+  }
+  mobileTab.value = "edit";
+  void nextTick(() => {
+    if (target === "title") {
+      titleInputRef.value?.focus();
+    } else {
+      editor.value?.commands.focus("start");
+    }
+  });
+}
+
+const jobDisplayElapsedMs = computed(() => {
+  const js = jobStatus.value;
+  if (!js) return 0;
+  try {
+    const rawClick = window.sessionStorage.getItem(`hitLayoutClickTs:${js.id}`);
+    if (rawClick && (js.status === "queued" || js.status === "running")) {
+      const clickTs = Number(rawClick);
+      if (Number.isFinite(clickTs) && clickTs > 0) {
+        return Math.max(js.elapsedMs || 0, Date.now() - clickTs);
+      }
+    }
+  } catch {
+    // ignore storage restriction
+  }
+  return js.elapsedMs || 0;
 });
 
 const isCoverGenerating = computed(() => {
   if (!isAiRunning.value || !coverCard.value) return false;
-  if (jobStatus.value?.stage === "translate" || jobStatus.value?.stage === "plan") return false;
+  if (showAgentOverlay.value) return false;
   const meta = jobStatus.value?.cards?.[coverCard.value.id];
-  return Boolean(meta && meta.status !== "done" && meta.status !== "failed");
+  return Boolean(meta && meta.status === "pending");
 });
 
-const aiProgressPercent = computed(() => {
+const orderedStage2Cards = computed(() => {
+  const art = article.value;
   const js = jobStatus.value;
-  if (!js) return 0;
-  if (js.status === "completed") return 100;
-  if (js.stage === "translate") {
-    const ratio = js.sectionsTotal ? js.sectionsDone / js.sectionsTotal : 0;
-    return Math.max(8, Math.round(10 + ratio * 40));
+  if (!art || !js) return [];
+  const docNodes = ((art.document as { content?: Record<string, unknown>[] } | undefined)?.content) || [];
+  const orderedIds: string[] = [];
+  if (art.coverCardId) orderedIds.push(art.coverCardId);
+  const groupById = new Map(art.groups.filter((g) => !g.restored).map((g) => [g.id, g]));
+  for (const node of docNodes) {
+    if (node.type === "figureGroupSlot") {
+      const gid = String((node.attrs as Record<string, unknown> | undefined)?.groupId || "");
+      const grp = groupById.get(gid);
+      if (grp) {
+        for (const cid of grp.cardIds) {
+          if (!orderedIds.includes(cid)) orderedIds.push(cid);
+        }
+      }
+    }
   }
-  if (js.stage === "plan") return 58;
-  if (js.stage === "cards") {
-    const ratio = js.promptsTotal ? js.promptsDone / js.promptsTotal : 0;
-    return Math.min(96, Math.round(64 + ratio * 32));
+  for (const cid of Object.keys(js.cards || {})) {
+    const meta = js.cards[cid];
+    if (meta && meta.status !== "removed" && !orderedIds.includes(cid)) {
+      orderedIds.push(cid);
+    }
   }
-  return 100;
+  const cardById = new Map(art.cards.map((c) => [c.id, c]));
+  const hasNewStepModel = Array.isArray(js.steps) && js.steps.length > 0;
+  return orderedIds
+    .map((cid) => {
+      const card = cardById.get(cid);
+      const meta = js.cards?.[cid];
+      if (!card && !meta) return null;
+      if (meta?.status === "removed") return null;
+      const isCover = card ? card.isCover : Boolean(meta?.isCover);
+      const status = meta?.status || (card?.prompt?.trim() ? "done" : "pending");
+      let displayState: "ready" | "running" | "queued" | "failed" | "legacy_pending" = "queued";
+      if (status === "done") displayState = "ready";
+      else if (status === "failed") displayState = "failed";
+      else if (meta?.startedAt) displayState = "running";
+      else if (!hasNewStepModel) displayState = "legacy_pending";
+      return {
+        cardId: cid,
+        card: card || null,
+        isCover,
+        label: card ? cardLabel(card) : isCover ? "封面" : "配图",
+        name: card?.name || meta?.name || (isCover ? "公众号封面" : "正文配图"),
+        cardType: card?.cardType || String(meta?.cardType || "info"),
+        ratio: card?.ratio || "",
+        displayState,
+        error: meta?.error || "",
+      };
+    })
+    .filter((item): item is NonNullable<typeof item> => item !== null);
 });
 
-const aiStageHint = computed(() => {
-  const js = jobStatus.value;
-  if (!js) return "";
-  if (jobPollFailed.value) {
-    return "暂时无法获取进度，后台任务可能仍在运行，可点击「刷新状态」重新查询原任务。";
-  }
-  if (js.errorMessage) return js.errorMessage;
-  if (js.stage === "translate") {
-    return "正在并发整理中文并补译英文对照（点阵流光处即将落地），你随时可以直接修改中文正文，不会被覆盖。";
-  }
-  if (js.stage === "plan") {
-    return js.stageNotice || "双语正文已就绪，正在规划章节标题、封面和正文配图。";
-  }
-  if (js.stage === "cards") {
-    return `正在逐张撰写生图提示词（${js.promptsDone}/${js.promptsTotal}），已经点亮的卡片现在就可以先打开制作配图。`;
-  }
-  return "";
+const stage1CompletedSteps = computed(() => {
+  const steps = jobStatus.value?.steps || article.value?.latestLayoutSummary?.steps || [];
+  const labelMap: Record<string, string> = {
+    import: "解析原稿",
+    translate: "正文整理与翻译",
+    plan: "内容分析与布局规划",
+    check: "检查配图节奏",
+    review: "条件复审",
+    layout: "同步正文与图位",
+  };
+  return steps
+    .filter((s) => s.id in labelMap && (s.state === "done" || s.state === "skipped"))
+    .map((s) => ({
+      ...s,
+      title: labelMap[s.id] || s.id,
+      durationLabel:
+        s.durationMs == null ? "" : s.durationMs < 1000 ? "<1 秒" : `${Math.round(s.durationMs / 1000)} 秒`,
+    }));
 });
+
+const visiblePacingIssues = computed(() => {
+  if (jobStatus.value && !jobStatus.value.invalidated && (jobStatus.value.pacingIssues?.length || 0) > 0) {
+    return {
+      items: jobStatus.value.pacingIssues || [],
+      isHistorical:
+        article.value != null &&
+        jobStatus.value.layoutRevision != null &&
+        article.value.revision > jobStatus.value.layoutRevision,
+    };
+  }
+  const summary = article.value?.latestLayoutSummary;
+  if (summary && summary.pacingIssues?.length) {
+    return {
+      items: summary.pacingIssues,
+      isHistorical:
+        article.value != null &&
+        summary.layoutRevision != null &&
+        article.value.revision > summary.layoutRevision,
+    };
+  }
+  return { items: [], isHistorical: false };
+});
+
+function formatCardTypeZh(cardType: string): string {
+  const map: Record<string, string> = {
+    cover: "封面",
+    info: "信息图",
+    compare: "对照图",
+    flow: "流程图",
+    checklist: "清单卡",
+    scene: "场景图",
+    comic: "四格漫画",
+  };
+  return map[cardType] || cardType;
+}
+
+function formatRatioZh(ratio: string, isCover: boolean, cardType: string): string {
+  if (isCover || cardType === "cover") return "2.35:1 封面";
+  if (cardType === "comic" || ratio === "1024x2320") return "四格竖排";
+  if (ratio === "3:2") return "横版";
+  if (ratio === "1:1") return "方形";
+  if (ratio === "2:3") return "竖版";
+  return ratio;
+}
+
+function locatePacingIssue(issue: { anchorId: string; groupId: string | null }) {
+  if (!article.value) return;
+  if (issue.groupId) {
+    const grp = article.value.groups.find((g) => g.id === issue.groupId && !g.restored);
+    if (grp && grp.cardIds[0]) {
+      locateInEditor(grp.cardIds[0], false);
+      return;
+    }
+  }
+  if (issue.anchorId) {
+    const el = document.querySelector(`[data-pair-id="${issue.anchorId}"]`) as HTMLElement | null;
+    if (el) {
+      el.scrollIntoView({ behavior: "smooth", block: "center" });
+    }
+  }
+}
 
 const proseNotes = computed(() => {
   const doc = (article.value?.document as { content?: Record<string, unknown>[] } | undefined)?.content || [];
-  const list: { id: string; level: string; msg: string; before?: string; suggestedZh?: string; suggestedEn?: string }[] = [];
+  const grouped = new Map<
+    string,
+    {
+      id: string;
+      nodeIds: string[];
+      level: string;
+      msg: string;
+      details?: string[];
+      before?: string;
+      suggestedZh?: string;
+      suggestedEn?: string;
+    }
+  >();
+  const preexistingNodeIds: string[] = [];
+  const preexistingDetails: string[] = [];
+  const preexistingLabels: string[] = [];
+  const seenPreexistingDetail = new Set<string>();
+  const seenPreexistingLabel = new Set<string>();
+
   for (const node of doc) {
     const attrs = (node.attrs || {}) as Record<string, unknown>;
     const note = attrs.proseNote as Record<string, unknown> | null | undefined;
     if (note && !note.dismissed) {
-      list.push({
-        id: String(attrs.pairId || attrs.id || ""),
-        level: String(note.level || "warn"),
-        msg: String(note.msg || ""),
-        before: note.before ? String(note.before) : undefined,
-        suggestedZh: note.suggestedZh ? String(note.suggestedZh) : undefined,
-        suggestedEn: note.suggestedEn ? String(note.suggestedEn) : undefined,
-      });
+      const nodeId = String(attrs.pairId || attrs.id || "");
+      const level = String(note.level || "warn");
+      const msg = String(note.msg || "");
+      const before = note.before ? String(note.before) : undefined;
+      const suggestedZh = note.suggestedZh ? String(note.suggestedZh) : undefined;
+      const suggestedEn = note.suggestedEn ? String(note.suggestedEn) : undefined;
+
+      // 全文所有「中文文风检查（原稿提醒）」严格合并为唯一一条，避免按段落或分节重复堆叠
+      if (
+        level === "warn" &&
+        msg.startsWith("中文文风检查（原稿提醒）") &&
+        !before &&
+        !suggestedZh &&
+        !suggestedEn
+      ) {
+        if (nodeId && !preexistingNodeIds.includes(nodeId)) {
+          preexistingNodeIds.push(nodeId);
+        }
+        const body = msg.replace(/^中文文风检查（原稿提醒）[：:]\s*/, "").trim();
+        if (body && !seenPreexistingDetail.has(body)) {
+          seenPreexistingDetail.add(body);
+          preexistingDetails.push(body);
+          const ruleMatch = body.match(/^([^共（(：:，,。]{2,12})/);
+          if (ruleMatch && !seenPreexistingLabel.has(ruleMatch[1])) {
+            seenPreexistingLabel.add(ruleMatch[1]);
+            preexistingLabels.push(ruleMatch[1]);
+          }
+        }
+        continue;
+      }
+
+      const dedupKey = `${level}\u0000${msg}\u0000${before || ""}\u0000${suggestedZh || ""}\u0000${suggestedEn || ""}`;
+      const existing = grouped.get(dedupKey);
+      if (existing) {
+        if (nodeId && !existing.nodeIds.includes(nodeId)) {
+          existing.nodeIds.push(nodeId);
+        }
+      } else {
+        grouped.set(dedupKey, {
+          id: nodeId || dedupKey,
+          nodeIds: nodeId ? [nodeId] : [],
+          level,
+          msg,
+          before,
+          suggestedZh,
+          suggestedEn,
+        });
+      }
     }
+  }
+
+  const list = Array.from(grouped.values());
+  if (preexistingNodeIds.length > 0) {
+    const summaryMsg =
+      preexistingDetails.length === 1
+        ? `中文文风检查（原稿提醒）：${preexistingDetails[0]}`
+        : preexistingLabels.length > 0
+          ? `中文文风检查（原稿提醒）：原稿包含 ${preexistingLabels.join("、")} 等表达（不影响发布，可按需微调）。`
+          : "中文文风检查（原稿提醒）：原稿存在可优化表达（不影响发布，可按需微调）。";
+    list.unshift({
+      id: "__preexisting_prose_summary__",
+      nodeIds: preexistingNodeIds,
+      level: "warn",
+      msg: summaryMsg,
+      details: preexistingDetails.length > 1 ? preexistingDetails : undefined,
+    });
   }
   return list;
 });
@@ -496,36 +932,78 @@ function extractSlotGroupIds(doc: Record<string, unknown> | null | undefined): s
     .join(",");
 }
 
-function syncRemoteArticleInPoll(latest: ArticleDetail, forceDocSync = false) {
-  if (!article.value) {
-    applyArticleState(latest, true);
-    return;
-  }
-  const editorDoc = editor.value ? (editor.value.getJSON() as Record<string, unknown>) : null;
-  const slotsOutOfSync =
-    editorDoc !== null && extractSlotGroupIds(editorDoc) !== extractSlotGroupIds(latest.document);
-  const needsDocSync =
-    saveStatus.value === "saved" &&
-    (forceDocSync || slotsOutOfSync || latest.revision > article.value.revision);
-
-  if (needsDocSync) {
-    if (editor.value?.view.composing) {
-      // 输入法组词期间绝不强制改写正文或移动光标，留待下次轮询同步
-      return;
-    }
-    const prevPos = editor.value?.state.selection.from ?? null;
-    applyArticleState(latest, true);
-    if (prevPos !== null && editor.value && !editor.value.view.composing) {
-      try {
-        const maxPos = Math.max(1, editor.value.state.doc.content.size);
-        const safePos = Math.min(prevPos, maxPos);
-        editor.value.commands.setTextSelection(safePos);
-      } catch {
-        // 光标位置落到图卡原子节点边界时安全忽略，绝不中断轮询
+function syncRemoteArticleInPoll(
+  latest: ArticleDetail,
+  opts: {
+    jobId?: string;
+    planDone?: boolean;
+    layoutRevision?: number | null;
+    isLegacyJob?: boolean;
+  } = {},
+): "applied" | "deferred" | "failed" {
+  try {
+    if (!article.value || latest.id !== article.value.id) {
+      applyArticleState(latest, true);
+      if (opts.jobId && opts.planDone) {
+        const targetRev = opts.layoutRevision ?? latest.revision;
+        if (latest.revision >= targetRev) {
+          appliedLayoutByJob.value = { ...appliedLayoutByJob.value, [opts.jobId]: latest.revision };
+        }
       }
+      return "applied";
     }
-  } else {
-    // Stage 3 卡片提示词更新不改动正文结构：仅刷新 cards / groups 与预览，绝不打断光标和撤销栈
+
+    const jobId = opts.jobId;
+    const targetRev = opts.layoutRevision ?? 0;
+    const alreadyLatched =
+      Boolean(jobId) &&
+      appliedLayoutByJob.value[jobId!] !== undefined &&
+      appliedLayoutByJob.value[jobId!] >= targetRev;
+
+    // 布局已解锁并锁存后，逐卡更新与完成通知绝不无条件 setContent，保护光标、撤销栈、输入法与抽屉状态
+    if (alreadyLatched) {
+      article.value = {
+        ...article.value,
+        cards: latest.cards,
+        groups: latest.groups,
+        snapshotCount: latest.snapshotCount,
+        latestLayoutSummary: latest.latestLayoutSummary ?? article.value.latestLayoutSummary,
+        updatedAt: latest.updatedAt,
+      };
+      refreshPreview();
+      return "applied";
+    }
+
+    const editorDoc = editor.value ? (editor.value.getJSON() as Record<string, unknown>) : null;
+    const slotsOutOfSync =
+      editorDoc !== null && extractSlotGroupIds(editorDoc) !== extractSlotGroupIds(latest.document);
+    const needsLayoutCommit = Boolean(opts.planDone || opts.isLegacyJob);
+    const hasReachedTargetRev = !opts.layoutRevision || latest.revision >= opts.layoutRevision;
+
+    if (needsLayoutCommit) {
+      if (!hasReachedTargetRev) {
+        return "deferred";
+      }
+      if (editor.value?.view.composing || saveStatus.value !== "saved") {
+        // 输入法组词、脏文档或保存中绝不当作同步成功
+        return "deferred";
+      }
+      applyArticleState(latest, true);
+      const afterDoc = editor.value ? (editor.value.getJSON() as Record<string, unknown>) : latest.document;
+      if (extractSlotGroupIds(afterDoc) !== extractSlotGroupIds(latest.document)) {
+        return "failed";
+      }
+      if (jobId) {
+        appliedLayoutByJob.value = { ...appliedLayoutByJob.value, [jobId]: latest.revision };
+      }
+      return "applied";
+    }
+
+    // 第一阶段整理翻译期间的只读同步
+    if (saveStatus.value === "saved" && !editor.value?.view.composing && (slotsOutOfSync || latest.revision > article.value.revision)) {
+      applyArticleState(latest, true);
+      return "applied";
+    }
     article.value = {
       ...article.value,
       cards: latest.cards,
@@ -534,41 +1012,80 @@ function syncRemoteArticleInPoll(latest: ArticleDetail, forceDocSync = false) {
       updatedAt: latest.updatedAt,
     };
     refreshPreview();
+    return saveStatus.value === "saved" ? "applied" : "deferred";
+  } catch {
+    return "failed";
   }
 }
 
 async function pollJob(jobId: string, skipInitialArticleFetch = false) {
   stopJobPolling();
+  const reqSeq = ++pollRequestSeq;
+  const boundArticleId = article.value?.id || String(route.params.id || "");
+  if (!boundArticleId) return;
+
   let st: JobStatusResponse;
   try {
     st = await api.getJob(jobId);
+    if (reqSeq !== pollRequestSeq || String(route.params.id || "") !== boundArticleId) {
+      return;
+    }
+    if (st.articleId !== boundArticleId) {
+      return;
+    }
     jobPollErrorCount = 0;
     jobPollFailed.value = false;
     jobStatus.value = st;
   } catch {
-    // 仅任务查询本身失败才计入连续失败次数；连续失败 6 次后提示并允许手动刷新原任务
+    if (reqSeq !== pollRequestSeq || String(route.params.id || "") !== boundArticleId) {
+      return;
+    }
     jobPollErrorCount += 1;
-    if (jobPollErrorCount < 6 && article.value) {
+    if (jobPollErrorCount < 6 && article.value?.id === boundArticleId) {
       jobPollTimer = window.setTimeout(() => pollJob(jobId), 2500);
     } else {
       jobPollFailed.value = true;
-      ui.showToast("暂时无法获取进度，请点击「刷新状态」重新查询");
+      ui.showToast("暂时取不到进度，请点击「刷新状态」重新查询原任务");
     }
     return;
   }
 
-  // 分开处理文章刷新：文章刷新失败不中断任务轮询
-  const mustFetch = !skipInitialArticleFetch || st.status === "completed" || st.status === "partial_failed";
-  let articleSynced = !mustFetch;
+  const isLegacyJob = st.planDone === undefined && (st.stage === "cards" || st.stage === "done");
+  const layoutCommitted = Boolean(st.planDone) || isLegacyJob;
+  const alreadyUnlocked = isLayoutUnlockedForJob(st);
+  const mustFetch = !skipInitialArticleFetch || layoutCommitted || st.status === "completed" || st.status === "partial_failed";
+  let syncOutcome: "applied" | "deferred" | "failed" = alreadyUnlocked ? "applied" : "deferred";
+
   if (article.value && mustFetch) {
     try {
-      const latest = await api.getArticle(article.value.id);
-      syncRemoteArticleInPoll(latest, st.status === "completed" && saveStatus.value === "saved");
-      articleRefreshFailed.value = false;
-      completedSyncFailed.value = false;
-      articleSynced = true;
+      const latest = await api.getArticle(boundArticleId);
+      if (reqSeq !== pollRequestSeq || String(route.params.id || "") !== boundArticleId) {
+        return;
+      }
+      syncOutcome = syncRemoteArticleInPoll(latest, {
+        jobId: st.id,
+        planDone: Boolean(st.planDone),
+        layoutRevision: st.layoutRevision,
+        isLegacyJob,
+      });
+      articleRefreshFailed.value = syncOutcome === "failed";
+      if (layoutCommitted && !isLayoutUnlockedForJob(st)) {
+        layoutSyncFailed.value = syncOutcome === "failed";
+      } else {
+        layoutSyncFailed.value = false;
+      }
+      if (st.status === "completed") {
+        completedSyncFailed.value = !isLayoutUnlockedForJob(st) || syncOutcome === "failed";
+      }
     } catch {
+      if (reqSeq !== pollRequestSeq || String(route.params.id || "") !== boundArticleId) {
+        return;
+      }
+      syncOutcome = "failed";
       articleRefreshFailed.value = true;
+      if (layoutCommitted && !isLayoutUnlockedForJob(st)) {
+        layoutSyncFailed.value = true;
+      }
       if (st.status === "completed") {
         completedSyncFailed.value = true;
       }
@@ -578,21 +1095,61 @@ async function pollJob(jobId: string, skipInitialArticleFetch = false) {
   if (st.status === "queued" || st.status === "running") {
     jobPollTimer = window.setTimeout(() => pollJob(jobId), 1500);
   } else if (st.status === "completed") {
-    if (articleSynced) {
+    if (isLayoutUnlockedForJob(st) && syncOutcome !== "failed") {
+      completedSyncFailed.value = false;
       showDoneSummary.value = true;
       if (article.value) {
         api
           .getDiff(article.value.id)
           .then((d) => {
-            doneDiffStats.value = d.stats;
+            if (article.value?.id === boundArticleId) {
+              doneDiffStats.value = d.stats;
+            }
           })
           .catch(() => {});
       }
-      ui.showToast("AI 整理、双语补译与配图提示词已全部就绪，可点「对照原稿」核对改动");
+      ui.showToast(`正文和 ${st.promptsTotal} 张卡的提示词已就绪`);
     } else {
       showDoneSummary.value = false;
-      ui.showToast("排版已完成，文章刷新失败，请点击「重新加载」获取最新内容");
+      completedSyncFailed.value = true;
+      ui.showToast("排版已完成，正文尚未同步，请点击「重新同步正文」获取最新内容");
     }
+  }
+}
+
+async function resyncLayoutArticle() {
+  if (!article.value || syncingLayoutArticle.value) return;
+  const boundId = article.value.id;
+  syncingLayoutArticle.value = true;
+  try {
+    const latest = await api.getArticle(boundId);
+    if (article.value?.id !== boundId) return;
+    const js = jobStatus.value;
+    const outcome = syncRemoteArticleInPoll(latest, {
+      jobId: js?.id,
+      planDone: Boolean(js?.planDone),
+      layoutRevision: js?.layoutRevision,
+      isLegacyJob: Boolean(js && js.planDone === undefined && (js.stage === "cards" || js.stage === "done")),
+    });
+    if (outcome === "applied") {
+      articleRefreshFailed.value = false;
+      layoutSyncFailed.value = false;
+      completedSyncFailed.value = false;
+      if (js?.status === "completed" && isLayoutUnlockedForJob(js)) {
+        showDoneSummary.value = true;
+      }
+      ui.showToast("已同步最新正文与配图位置");
+    } else if (outcome === "deferred") {
+      ui.showToast("检测到未保存的编辑或输入法组词，暂未覆盖正文，请完成保存后再同步");
+    } else {
+      layoutSyncFailed.value = true;
+      ui.showToast("同步正文失败，请稍后重试");
+    }
+  } catch (e) {
+    layoutSyncFailed.value = true;
+    ui.showToast(e instanceof ApiError ? e.message : "同步正文失败，请稍后重试");
+  } finally {
+    syncingLayoutArticle.value = false;
   }
 }
 
@@ -607,49 +1164,28 @@ async function refreshJobStatus() {
   }
 }
 
-async function reloadCompletedArticle() {
-  if (!article.value || reloadingArticle.value) return;
-  if (saveStatus.value !== "saved") {
-    ui.showToast("检测到未保存的编辑，已保留当前正文，请先保存或处理冲突后再重新加载");
-    return;
-  }
-  reloadingArticle.value = true;
-  try {
-    const latest = await api.getArticle(article.value.id);
-    syncRemoteArticleInPoll(latest, true);
-    articleRefreshFailed.value = false;
-    completedSyncFailed.value = false;
-    if (jobStatus.value?.status === "completed") {
-      showDoneSummary.value = true;
-      api
-        .getDiff(article.value.id)
-        .then((d) => {
-          doneDiffStats.value = d.stats;
-        })
-        .catch(() => {});
-    }
-    ui.showToast("已重新加载最新正文");
-  } catch (e) {
-    ui.showToast(e instanceof ApiError ? e.message : "文章刷新失败，请稍后重试");
-  } finally {
-    reloadingArticle.value = false;
-  }
-}
-
 async function startAiAutoLayout() {
-  if (!article.value) return;
+  if (!article.value || startingAi.value || isAiRunning.value) return;
   if (saveStatus.value === "saving") await flushSave();
   startingAi.value = true;
+  const clickStartMs = Date.now();
   showDoneSummary.value = false;
   doneDiffStats.value = null;
   overlayDismissedJobId.value = null;
+  unlockToastedJobId.value = null;
   jobPollFailed.value = false;
   articleRefreshFailed.value = false;
+  layoutSyncFailed.value = false;
   completedSyncFailed.value = false;
   try {
     const st = await api.startAutoLayout(article.value.id);
+    try {
+      window.sessionStorage.setItem(`hitLayoutClickTs:${st.id}`, String(clickStartMs));
+    } catch {
+      // ignore storage restriction
+    }
     jobStatus.value = st;
-    ui.showToast("AI Agent 已开始自动排版，前两步将临时锁定编辑区");
+    ui.showToast("已提交自动排版任务，正文与配图位置就绪后立即解锁编辑");
     pollJob(st.id);
   } catch (e) {
     ui.showToast(e instanceof ApiError ? e.message : "启动 AI 排版失败");
@@ -694,14 +1230,16 @@ async function retryJobUnit(targetType?: "chunk" | "card", targetId?: string) {
   }
 }
 
-async function dismissProseNote(nodeId: string) {
+async function dismissProseNote(nodeIds: string[]) {
   if (!article.value || !editor.value) return;
+  const idSet = new Set(nodeIds);
   const doc = normalizeDocBeforeSave(editor.value.getJSON() as Record<string, unknown>) as {
     content?: Record<string, unknown>[];
   };
   for (const node of doc.content || []) {
     const attrs = (node.attrs || {}) as Record<string, unknown>;
-    if ((attrs.pairId || attrs.id) === nodeId && attrs.proseNote) {
+    const curId = String(attrs.pairId || attrs.id || "");
+    if (idSet.has(curId) && attrs.proseNote) {
       (attrs.proseNote as Record<string, unknown>).dismissed = true;
     }
   }
@@ -732,10 +1270,27 @@ const editor = useEditor({
 
 async function refreshPreview() {
   if (!article.value) return;
+  const boundId = article.value.id;
+  const seq = ++previewRequestSeq;
+  const prevScrollTop = phoneViewportRef.value?.scrollTop ?? 0;
+  previewLoading.value = true;
+  previewError.value = "";
   try {
-    previewData.value = await api.getPreview(article.value.id);
+    const data = await api.getPreview(boundId);
+    if (seq !== previewRequestSeq || article.value?.id !== boundId) return;
+    previewData.value = data;
+    void nextTick(() => {
+      if (phoneViewportRef.value && prevScrollTop > 0) {
+        phoneViewportRef.value.scrollTop = prevScrollTop;
+      }
+    });
   } catch (e) {
-    ui.showToast(e instanceof ApiError ? e.message : "渲染预览失败");
+    if (seq !== previewRequestSeq || article.value?.id !== boundId) return;
+    previewError.value = e instanceof ApiError ? e.message : "预览刷新失败，请稍后重试";
+  } finally {
+    if (seq === previewRequestSeq) {
+      previewLoading.value = false;
+    }
   }
 }
 
@@ -760,16 +1315,27 @@ function applyArticleState(next: ArticleDetail, syncEditorContent = true) {
 async function loadArticle() {
   const id = String(route.params.id || "");
   if (!id) return;
+  const seq = ++loadRequestSeq;
+  pollRequestSeq += 1;
   if (loadedArticleId !== id) {
     loadedArticleId = id;
     expandedPairIds.value = new Set();
     editorViewMode.value = readArticleViewMode(id);
+    appliedLayoutByJob.value = {};
+    unlockToastedJobId.value = null;
+    stage2CardsExpanded.value = false;
+    stage2StepsExpanded.value = false;
+    pacingPanelExpanded.value = false;
+    previewExpanded.value = false;
+    previewData.value = null;
+    previewError.value = "";
   }
   stopJobPolling();
   stopImageGenPolling();
   jobPollErrorCount = 0;
   jobPollFailed.value = false;
   articleRefreshFailed.value = false;
+  layoutSyncFailed.value = false;
   completedSyncFailed.value = false;
   showDoneSummary.value = false;
   doneDiffStats.value = null;
@@ -777,10 +1343,38 @@ async function loadArticle() {
   loading.value = true;
   try {
     const data = await api.getArticle(id);
-    applyArticleState(data, true);
+    if (seq !== loadRequestSeq || String(route.params.id || "") !== id) return;
+    try {
+      window.localStorage.setItem(LAST_OPENED_ARTICLE_KEY, data.id);
+    } catch {
+      // ignore storage restriction
+    }
+
+    // 首次打开带有 activeJob 时先确定任务状态与可编辑性，避免先露出可编辑旧稿再锁回去
     const activeJobId = data.activeJob ? String((data.activeJob as Record<string, unknown>).id || "") : "";
+    let initialJob: JobStatusResponse | null = null;
+    if (activeJobId) {
+      try {
+        initialJob = await api.getJob(activeJobId);
+        if (seq !== loadRequestSeq || String(route.params.id || "") !== id) return;
+      } catch {
+        initialJob = null;
+      }
+    }
+
+    jobStatus.value = initialJob;
+    applyArticleState(data, true);
+    if (initialJob && !initialJob.invalidated) {
+      const isLegacy = initialJob.planDone === undefined && (initialJob.stage === "cards" || initialJob.stage === "done");
+      if ((initialJob.planDone && data.revision >= (initialJob.layoutRevision ?? 0)) || isLegacy) {
+        appliedLayoutByJob.value = { ...appliedLayoutByJob.value, [initialJob.id]: data.revision };
+        unlockToastedJobId.value = initialJob.id;
+      }
+    }
+
     loading.value = false;
     await nextTick();
+    if (seq !== loadRequestSeq || String(route.params.id || "") !== id) return;
     if (editor.value && article.value) {
       applyingRemoteDoc = true;
       editor.value.commands.setContent(article.value.document, false);
@@ -789,12 +1383,36 @@ async function loadArticle() {
     }
     syncTitleHeights();
     if (activeJobId) {
-      await pollJob(activeJobId, true);
+      if (initialJob && (initialJob.status === "queued" || initialJob.status === "running")) {
+        jobPollTimer = window.setTimeout(() => pollJob(activeJobId), 1500);
+      } else if (!initialJob) {
+        await pollJob(activeJobId, true);
+      }
     } else {
       jobStatus.value = null;
     }
     ensureImageGenPolling();
+
+    // 消费来自首页的一次性直达意图（如 ?action=review），并立即清理 query 防止刷新重复弹窗
+    const routeAction = typeof route.query.action === "string" ? route.query.action : "";
+    if (routeAction) {
+      const cleanQuery = { ...route.query };
+      delete cleanQuery.action;
+      void router.replace({ path: route.path, query: cleanQuery });
+      if (!showAgentOverlay.value) {
+        if (routeAction === "review") {
+          const target = findCardByPriority(["pending-adopt"]);
+          if (target) openDrawerForCard(target);
+        } else if (routeAction === "fix-card") {
+          const target = findCardByPriority(["failed", "stale", "pending"]);
+          if (target) openDrawerForCard(target);
+        } else if (routeAction === "preflight") {
+          void openPreflight();
+        }
+      }
+    }
   } catch (e) {
+    if (seq !== loadRequestSeq) return;
     loading.value = false;
     ui.showToast(e instanceof ApiError ? e.message : "加载稿件失败");
     router.push("/");
@@ -812,12 +1430,13 @@ function cardLabel(card: CardItem): string {
   return card.isCover ? "封面" : `图 ${String(card.cardNumber).padStart(2, "0")}`;
 }
 
-function cardProgressState(c: CardItem): "adopted" | "pending-adopt" | "generating" | "failed" | "pending" {
+function cardProgressState(c: CardItem): CardProgressState {
   const g = c.latestGeneration;
   const s = suggestStore.getEntry(c.id);
   if (s?.status === "revising" || g?.status === "queued" || g?.status === "running") return "generating";
   if (g?.isPendingAdopt && g?.asset) return "pending-adopt";
   if (c.state === "failed" || g?.status === "failed" || s?.status === "error") return "failed";
+  if (c.state === "stale") return "stale";
   if (c.state === "adopted" && c.imageUrl) return "adopted";
   return "pending";
 }
@@ -827,10 +1446,11 @@ function cardProgressLabel(c: CardItem): string {
   if (s?.status === "revising") return "改图中";
   const st = cardProgressState(c);
   if (st === "generating") return "生图中";
-  if (st === "pending-adopt") return "待采用";
+  if (st === "pending-adopt") return "待核对";
+  if (st === "stale") return "待核对变更";
   if (st === "adopted") return "已采用";
   if (st === "failed") return "失败";
-  return "待生图";
+  return "待制作";
 }
 
 function jumpToCard(c: CardItem) {
@@ -902,11 +1522,36 @@ async function triggerCardImageGen(card: CardItem, promptOverride?: string) {
     ui.showToast("服务端尚未配置 AI 生图模型，请使用手动上传");
     return;
   }
+  const effectivePrompt = (promptOverride ?? card.prompt ?? "").trim();
+  const jmeta = jobStatus.value && !jobStatus.value.invalidated ? jobStatus.value.cards?.[card.id] : undefined;
+  if (!effectivePrompt || (jmeta && jmeta.status !== "done")) {
+    ui.showToast("该卡提示词尚未就绪，暂不能发起生图");
+    return;
+  }
   try {
     const gen = await api.generateCardImage(card.id, promptOverride);
     patchCardGenerations([gen]);
     ui.showToast(`已启动「${cardLabel(card)}」AI 生图，请稍候…`);
     ensureImageGenPolling();
+
+    // 消费来自首页的一次性直达意图（如 ?action=review），并立即清理 query 防止刷新重复弹窗
+    const routeAction = typeof route.query.action === "string" ? route.query.action : "";
+    if (routeAction) {
+      const cleanQuery = { ...route.query };
+      delete cleanQuery.action;
+      void router.replace({ path: route.path, query: cleanQuery });
+      if (!showAgentOverlay.value) {
+        if (routeAction === "review") {
+          const target = findCardByPriority(["pending-adopt"]);
+          if (target) openDrawerForCard(target);
+        } else if (routeAction === "fix-card") {
+          const target = findCardByPriority(["failed", "stale", "pending"]);
+          if (target) openDrawerForCard(target);
+        } else if (routeAction === "preflight") {
+          void openPreflight();
+        }
+      }
+    }
   } catch (e) {
     ui.showToast(e instanceof ApiError ? e.message : "启动 AI 生图失败");
   }
@@ -1061,21 +1706,26 @@ function locateInPreview(cardId: string) {
 }
 
 function locateInEditor(cardId: string, openDrawer = true) {
+  if (previewExpanded.value) {
+    togglePreviewExpanded(false);
+  }
   mobileTab.value = "edit";
-  const el = document.getElementById(`card-slot-${cardId}`);
-  if (el) {
-    el.scrollIntoView({ behavior: "smooth", block: "center" });
-    flashingCardId.value = cardId;
-    window.setTimeout(() => {
-      if (flashingCardId.value === cardId) flashingCardId.value = null;
-    }, 1400);
-    if (openDrawer) {
-      const card = article.value?.cards.find((c) => c.id === cardId);
-      if (card) {
-        drawCardId.value = card.id;
+  void nextTick(() => {
+    const el = document.getElementById(`card-slot-${cardId}`);
+    if (el) {
+      el.scrollIntoView({ behavior: "smooth", block: "center" });
+      flashingCardId.value = cardId;
+      window.setTimeout(() => {
+        if (flashingCardId.value === cardId) flashingCardId.value = null;
+      }, 1400);
+      if (openDrawer) {
+        const card = article.value?.cards.find((c) => c.id === cardId);
+        if (card) {
+          drawCardId.value = card.id;
+        }
       }
     }
-  }
+  });
 }
 
 function onPreviewClick(e: MouseEvent) {
@@ -1200,8 +1850,25 @@ function onGlobalClick() {
 
 function onGlobalKeydown(e: KeyboardEvent) {
   if (e.key === "Escape") {
-    if (cardNavOpen.value) cardNavOpen.value = false;
-    if (moreOpen.value) moreOpen.value = false;
+    if (cardNavOpen.value) {
+      cardNavOpen.value = false;
+      return;
+    }
+    if (moreOpen.value) {
+      moreOpen.value = false;
+      return;
+    }
+    if (
+      previewExpanded.value &&
+      !drawCardId.value &&
+      !showPreflight.value &&
+      !showRecovery.value &&
+      !showDiffModal.value &&
+      !showRawInputModal.value &&
+      !convertDialog.value
+    ) {
+      togglePreviewExpanded(false);
+    }
   }
 }
 
@@ -1213,6 +1880,8 @@ onMounted(() => {
 });
 
 onBeforeUnmount(() => {
+  pollRequestSeq += 1;
+  loadRequestSeq += 1;
   window.clearTimeout(saveTimer);
   stopJobPolling();
   stopImageGenPolling();
@@ -1243,8 +1912,15 @@ watch(
     if (locked) {
       drawCardId.value = null;
       cardNavOpen.value = false;
-    } else if (prevLocked && jobStatus.value?.stage === "cards" && isAiRunning.value) {
-      ui.showToast("中英正文与配图槽位已就绪，编辑区已解锁，提示词继续后台逐张点亮");
+    } else if (
+      prevLocked &&
+      jobStatus.value &&
+      isLayoutUnlockedForJob(jobStatus.value) &&
+      unlockToastedJobId.value !== jobStatus.value.id &&
+      jobStatus.value.status !== "completed"
+    ) {
+      unlockToastedJobId.value = jobStatus.value.id;
+      ui.showToast("正文已可编辑，配图提示词将在后台逐张完成");
     }
   },
   { immediate: true },
@@ -1271,7 +1947,7 @@ watch(
       <img class="logo-mark" src="/assets/logo-ip-128.png" width="24" height="24" alt="HIT 扫地僧" />
       <strong
         style="
-          max-width: 320px;
+          max-width: 280px;
           overflow: hidden;
           text-overflow: ellipsis;
           white-space: nowrap;
@@ -1282,12 +1958,14 @@ watch(
       </strong>
       <i style="flex: 1" />
       <span
-        v-if="ui.auth.aiConfigured && ui.auth.aiTextModel"
-        class="model-badge-pill hide-sm"
-        :title="`当前文本模型：${ui.auth.aiTextProfileLabel || ''} · ${ui.auth.aiTextModel}（可在后台管理中切换）`"
+        v-if="article"
+        class="header-stage-pill hide-sm"
+        :class="`is-${workbenchStage.tone}`"
+        :title="workbenchStage.statusTooltip"
       >
-        <AppIcon name="ai" />
-        <span>{{ ui.auth.aiTextModel }}</span>
+        <span v-if="workbenchStage.tone === 'running'" class="ai-pulse-dot" />
+        <span v-else class="header-stage-dot" />
+        <span>{{ workbenchStage.statusText }}</span>
       </span>
       <small
         class="hide-sm"
@@ -1312,61 +1990,72 @@ watch(
         <button
           type="button"
           class="icon-btn"
-          title="更多（对照原稿、恢复、导出）"
+          title="更多（查看原文、对照原稿、恢复、导出、模型信息）"
           aria-label="更多"
           @click="cardNavOpen = false; moreOpen = !moreOpen"
         >
           <AppIcon name="dots" />
         </button>
-        <div v-if="moreOpen && article" class="dropdown-menu" role="menu">
-          <button type="button" @click="moreOpen = false; showDiffModal = true">
-            <AppIcon name="draft" />
-            对照首次导入原稿
-          </button>
-          <button type="button" @click="moreOpen = false; showRecovery = true">
-            <AppIcon name="time" />
-            恢复稿件（v{{ article.revision }} · {{ article.snapshotCount }} 恢复点）
-          </button>
-          <button type="button" @click="handleManualSnapshot">
-            <AppIcon name="draft" />
-            手动记录恢复点
-          </button>
-          <button
-            v-if="ui.auth.aiConfigured && hasAiLayout && !isAiRunning"
-            type="button"
-            @click="rerunAiLayoutFromRaw"
-          >
-            <AppIcon name="ai" />
-            基于原稿重新 AI 排版…
-          </button>
-          <a
-            class="ref-chip"
-            style="border: 0; padding: 7px 10px"
-            :href="`/api/articles/${article.id}/export?format=clean_md`"
-            download
-          >
-            <AppIcon name="download" />
-            导出 article.md
-          </a>
-          <a
-            class="ref-chip"
-            style="border: 0; padding: 7px 10px"
-            :href="`/api/articles/${article.id}/export?format=work_md`"
-            download
-          >
-            <AppIcon name="download" />
-            导出工作稿（含提示词）
-          </a>
-          <a
-            class="ref-chip"
-            style="border: 0; padding: 7px 10px"
-            :href="`/api/articles/${article.id}/export?format=zip`"
-            download
-          >
-            <AppIcon name="download" />
-            导出稿件包 (.zip)
-          </a>
-        </div>
+        <Transition name="pop-menu">
+          <div v-if="moreOpen && article" class="dropdown-menu" role="menu">
+            <div
+              v-if="ui.auth.aiConfigured && ui.auth.aiTextModel"
+              class="dropdown-meta-row"
+              :title="`当前文本模型：${ui.auth.aiTextProfileLabel || ''} · ${ui.auth.aiTextModel}（可在后台管理中切换）`"
+            >
+              <AppIcon name="ai" />
+              <span>模型：{{ ui.auth.aiTextModel }}</span>
+            </div>
+            <button type="button" @click="moreOpen = false; showRawInputModal = true">
+              <AppIcon name="file" />
+              查看原文
+            </button>
+            <button type="button" @click="moreOpen = false; showDiffModal = true">
+              <AppIcon name="draft" />
+              对照首次导入原稿
+            </button>
+            <button type="button" @click="moreOpen = false; showRecovery = true">
+              <AppIcon name="time" />
+              恢复稿件（v{{ article.revision }} · {{ article.snapshotCount }} 恢复点）
+            </button>
+            <button type="button" @click="handleManualSnapshot">
+              <AppIcon name="draft" />
+              手动记录恢复点
+            </button>
+            <button
+              v-if="ui.auth.aiConfigured && hasAiLayout && !isAiRunning"
+              type="button"
+              @click="rerunAiLayoutFromRaw"
+            >
+              <AppIcon name="ai" />
+              基于原稿重新 AI 排版…
+            </button>
+            <a
+              class="ref-chip"
+              :href="`/api/articles/${article.id}/export?format=clean_md`"
+              download
+            >
+              <AppIcon name="download" />
+              正文 Markdown
+            </a>
+            <a
+              class="ref-chip"
+              :href="`/api/articles/${article.id}/export?format=work_md`"
+              download
+            >
+              <AppIcon name="download" />
+              工作稿 Markdown
+            </a>
+            <a
+              class="ref-chip"
+              :href="`/api/articles/${article.id}/export?format=zip`"
+              download
+            >
+              <AppIcon name="download" />
+              完整稿件包 (.zip)
+            </a>
+          </div>
+        </Transition>
       </div>
 
       <button
@@ -1378,17 +2067,32 @@ watch(
       >
         <AppIcon :name="ui.theme === 'dark' ? 'sun' : 'moon'" />
       </button>
-      <button type="button" class="primary" :disabled="!article" @click="openPreflight">
+      <button
+        type="button"
+        class="primary"
+        :disabled="!article"
+        @click="openPreflight"
+      >
         <AppIcon name="send" />
-        送入草稿箱
+        送入微信草稿箱
       </button>
     </header>
 
     <div class="workspace-switch">
-      <button type="button" :class="{ primary: mobileTab === 'edit' }" @click="mobileTab = 'edit'">
+      <button
+        type="button"
+        :class="{ 'is-active': mobileTab === 'edit' }"
+        :aria-pressed="mobileTab === 'edit' ? 'true' : 'false'"
+        @click="mobileTab = 'edit'"
+      >
         文章编辑
       </button>
-      <button type="button" :class="{ primary: mobileTab === 'preview' }" @click="mobileTab = 'preview'">
+      <button
+        type="button"
+        :class="{ 'is-active': mobileTab === 'preview' }"
+        :aria-pressed="mobileTab === 'preview' ? 'true' : 'false'"
+        @click="mobileTab = 'preview'"
+      >
         手机预览
       </button>
     </div>
@@ -1397,11 +2101,16 @@ watch(
       正在载入稿件与配图状态...
     </div>
 
-    <div v-else-if="article" class="workspace" :class="{ 'is-preview': mobileTab === 'preview' }">
+    <div
+      v-else-if="article"
+      class="workspace"
+      :class="{ 'is-preview': mobileTab === 'preview', 'is-preview-expanded': previewExpanded }"
+    >
       <!-- Left: Tiptap Bilingual Editor -->
       <section class="pane-left">
         <div class="editor-stage">
           <div class="editor-tools" :aria-disabled="showAgentOverlay ? 'true' : undefined">
+          <div class="editor-tools-left">
           <button
             type="button"
             class="tool-icon"
@@ -1442,6 +2151,7 @@ watch(
           >
             <AppIcon name="code" />
           </button>
+          <span class="divider tool-sep" />
           <button type="button" class="tool-icon" title="引用" aria-label="引用" @click="toggleParagraphStyle('blockquote')">
             <AppIcon name="quote" />
           </button>
@@ -1462,7 +2172,6 @@ watch(
           >
             <AppIcon name="undo" />
           </button>
-          <span class="divider" />
           <button
             type="button"
             title="在光标处拆段或插入新段落"
@@ -1477,10 +2186,12 @@ watch(
           >
             + 标题
           </button>
+          <span class="divider tool-sep" />
           <button type="button" class="link" @click="triggerConvert">
             <AppIcon name="img" />
             转为配图
           </button>
+          </div>
           <div class="editor-tools-right">
             <div
               class="view-mode-switch"
@@ -1526,33 +2237,36 @@ watch(
                 <AppIcon name="chevronDown" class="card-nav-caret" :class="{ 'is-open': cardNavOpen }" />
               </button>
 
-              <div v-if="cardNavOpen" class="card-nav-popover" role="region" aria-label="配图导航">
-                <div class="card-nav-popover-head">
-                  <strong>配图导航</strong>
-                  <small class="card-progress-count">
-                    已采用 {{ coverReadyCount + bodyReadyCount }}/{{ allActiveCards.length }}
-                    <template v-if="cardNavGeneratingCount > 0"> · 生成中 {{ cardNavGeneratingCount }}</template>
-                    <template v-if="cardNavPendingAdoptCount > 0"> · 待采用 {{ cardNavPendingAdoptCount }}</template>
-                    <template v-if="cardNavFailedCount > 0"> · 失败 {{ cardNavFailedCount }}</template>
-                  </small>
+              <Transition name="pop-menu">
+                <div v-if="cardNavOpen" class="card-nav-popover" role="region" aria-label="配图导航">
+                  <div class="card-nav-popover-head">
+                    <strong>配图导航</strong>
+                    <small class="card-progress-count">
+                      已采用 {{ coverReadyCount + bodyReadyCount }}/{{ allActiveCards.length }}
+                      <template v-if="cardNavGeneratingCount > 0"> · 生成中 {{ cardNavGeneratingCount }}</template>
+                      <template v-if="cardNavPendingAdoptCount > 0"> · 待核对 {{ cardNavPendingAdoptCount }}</template>
+                      <template v-if="cardNavStaleCount > 0"> · 变更 {{ cardNavStaleCount }}</template>
+                      <template v-if="cardNavFailedCount > 0"> · 失败 {{ cardNavFailedCount }}</template>
+                    </small>
+                  </div>
+                  <div class="card-nav-popover-grid">
+                    <button
+                      v-for="c in allActiveCards"
+                      :key="c.id"
+                      type="button"
+                      class="card-nav-pill"
+                      :class="[`is-${cardProgressState(c)}`, { 'is-active': drawCardId === c.id }]"
+                      :title="`${cardLabel(c)} · ${cardProgressLabel(c)}`"
+                      @click="jumpToCard(c)"
+                    >
+                      <span v-if="cardProgressState(c) === 'generating'" class="ai-pulse-dot" />
+                      <span v-else class="card-nav-dot" />
+                      <span>{{ cardLabel(c) }}</span>
+                      <small v-if="cardProgressState(c) !== 'adopted'">{{ cardProgressLabel(c) }}</small>
+                    </button>
+                  </div>
                 </div>
-                <div class="card-nav-popover-grid">
-                  <button
-                    v-for="c in allActiveCards"
-                    :key="c.id"
-                    type="button"
-                    class="card-nav-pill"
-                    :class="[`is-${cardProgressState(c)}`, { 'is-active': drawCardId === c.id }]"
-                    :title="`${cardLabel(c)} · ${cardProgressLabel(c)}`"
-                    @click="jumpToCard(c)"
-                  >
-                    <span v-if="cardProgressState(c) === 'generating'" class="ai-pulse-dot" />
-                    <span v-else class="card-nav-dot" />
-                    <span>{{ cardLabel(c) }}</span>
-                    <small v-if="cardProgressState(c) !== 'adopted'">{{ cardProgressLabel(c) }}</small>
-                  </button>
-                </div>
-              </div>
+              </Transition>
             </div>
             <button
               v-if="ui.auth.aiImageConfigured && (eligibleBatchGenCount > 0 || activeImageGenCount > 0)"
@@ -1592,55 +2306,50 @@ watch(
               'is-ai-planning': isAiPlanning,
             }"
           >
-            <!-- Sticky Live AI Progress Card (Visible after Stage 3 unlocks editor, or if overlay dismissed) -->
+            <!-- Stage 2 Non-Blocking Progress & Expandable Per-Card Status Bar -->
             <div
               v-if="!showAgentOverlay && jobStatus && jobStatus.status !== 'completed' && !jobStatus.invalidated"
               class="ai-stage-card"
               :class="{ 'is-warn': jobStatus.status === 'partial_failed' || jobPollFailed }"
             >
               <div class="ai-stage-top">
-                <img class="ai-stage-bot" src="/assets/robot-cameo.png" alt="" />
-                <div class="ai-step-pills">
-                  <span class="ai-step-pill is-done">✓ 原稿已载入</span>
-                  <span
-                    class="ai-step-pill"
-                    :class="
-                      jobStatus.stage === 'translate'
-                        ? 'is-active'
-                        : 'is-done'
-                    "
-                  >
-                    <span v-if="jobStatus.stage === 'translate'" class="ai-pulse-dot" />
-                    <template v-else>✓ </template>
-                    整理与补译 {{ jobStatus.sectionsDone }}/{{ jobStatus.sectionsTotal }}
-                  </span>
-                  <span
-                    class="ai-step-pill"
-                    :class="
-                      jobStatus.stage === 'plan'
-                        ? 'is-active'
-                        : jobStatus.stage === 'cards' || jobStatus.promptsTotal > 0
-                          ? 'is-done'
-                          : ''
-                    "
-                  >
-                    <span v-if="jobStatus.stage === 'plan'" class="ai-pulse-dot" />
-                    <template v-else-if="jobStatus.stage === 'cards' || jobStatus.promptsTotal > 0">✓ </template>
-                    规划章节与配图
-                  </span>
-                  <span
-                    class="ai-step-pill"
-                    :class="
-                      jobStatus.stage === 'cards'
-                        ? 'is-active'
-                        : ''
-                    "
-                  >
-                    <span v-if="jobStatus.stage === 'cards'" class="ai-pulse-dot" />
-                    生图提示词 {{ jobStatus.promptsDone }}/{{ jobStatus.promptsTotal }}
-                  </span>
-                </div>
+                <span v-if="isAiRunning && !jobPollFailed" class="ai-pulse-dot" style="color: var(--green)" />
+                <strong style="font-size: 13px; color: var(--ink)">
+                  {{
+                    jobPollFailed
+                      ? "暂时取不到进度"
+                      : jobStatus.status === "partial_failed"
+                        ? "部分卡片提示词生成暂停（正文仍可编辑）"
+                        : "✓ 正文已可编辑"
+                  }}
+                </strong>
+                <span class="stage2-summary-meta">
+                  配图提示词 {{ jobStatus.promptsDone }}/{{ jobStatus.promptsTotal }} 已就绪{{
+                    coverCard ? "（含封面）" : ""
+                  }}
+                </span>
+                <span
+                  v-if="(jobStatus.diagnostics?.splitCount || 0) > 0"
+                  class="stage2-split-pill"
+                >
+                  为保证双语可读性，新增 {{ jobStatus.diagnostics?.splitCount }} 张
+                </span>
                 <i class="spacer" />
+                <button
+                  type="button"
+                  class="ghost"
+                  @click="stage2CardsExpanded = !stage2CardsExpanded"
+                >
+                  {{ stage2CardsExpanded ? "收起详情" : "查看详情" }}
+                </button>
+                <button
+                  v-if="stage1CompletedSteps.length"
+                  type="button"
+                  class="ghost"
+                  @click="stage2StepsExpanded = !stage2StepsExpanded"
+                >
+                  {{ stage2StepsExpanded ? "收起步骤" : "查看已完成步骤" }}
+                </button>
                 <button
                   v-if="jobPollFailed || jobStatus.status === 'partial_failed'"
                   type="button"
@@ -1659,86 +2368,169 @@ watch(
                   仅重试失败单元
                 </button>
               </div>
-              <small style="color: var(--ink-2); display: block; margin-top: 8px; line-height: 1.5">
-                {{ aiStageHint }}
-              </small>
-              <small
-                v-if="articleRefreshFailed && !jobPollFailed"
-                style="color: var(--warn); display: block; margin-top: 4px; line-height: 1.45"
-              >
-                文章正文暂未刷新成功，仍在持续查询任务进度。
-              </small>
-              <div class="ai-progress-track">
-                <div class="ai-progress-fill" :style="{ width: `${aiProgressPercent}%` }" />
-              </div>
+
               <div
-                v-if="jobStatus.chunks.some((c) => c.status === 'failed')"
-                style="margin-top: 8px; display: flex; flex-direction: column; gap: 6px"
+                v-if="jobStatus.promptsTotal > 0"
+                class="ai-progress-track"
+                role="progressbar"
+                :aria-valuenow="Math.round((jobStatus.promptsDone / jobStatus.promptsTotal) * 100)"
+                aria-valuemin="0"
+                aria-valuemax="100"
+                aria-label="卡片提示词就绪进度"
               >
                 <div
-                  v-for="ch in jobStatus.chunks.filter((c) => c.status === 'failed')"
-                  :key="ch.chunkId"
-                  class="row"
-                  style="flex-wrap: wrap; gap: 8px"
-                >
-                  <button
-                    type="button"
-                    class="error"
-                    @click="retryJobUnit('chunk', ch.chunkId)"
-                  >
-                    重试 {{ ch.label }}
-                  </button>
-                  <small v-if="ch.error" style="color: var(--err); line-height: 1.45">
-                    {{ ch.error }}
-                  </small>
-                </div>
+                  class="ai-progress-fill"
+                  :style="{ width: `${Math.round((jobStatus.promptsDone / jobStatus.promptsTotal) * 100)}%` }"
+                />
               </div>
-              <div
-                v-if="Object.values(jobStatus.cards).some((c) => c.status === 'failed')"
-                class="row"
-                style="margin-top: 8px; flex-wrap: wrap"
+
+              <small
+                v-if="articleRefreshFailed && !jobPollFailed"
+                style="color: var(--warn); display: block; margin-top: 6px; line-height: 1.45"
               >
-                <button
-                  v-for="fc in Object.values(jobStatus.cards).filter((c) => c.status === 'failed')"
-                  :key="fc.cardId"
-                  type="button"
-                  class="error"
-                  @click="retryJobUnit('card', fc.cardId)"
-                >
-                  重试失败卡片 {{ fc.isCover ? "封面" : fc.cardId.slice(-4) }}
-                </button>
+                卡片状态同步暂有延迟，仍在持续查询后台任务。
+              </small>
+
+              <!-- Expandable Stage 1 Completed Steps Review -->
+              <div v-if="stage2StepsExpanded && stage1CompletedSteps.length" class="stage2-subpanel">
+                <div class="stage2-subpanel-title">第一阶段已完成步骤</div>
+                <ul class="stage2-step-list">
+                  <li v-for="st in stage1CompletedSteps" :key="st.id" class="stage2-step-row">
+                    <span class="stage2-mark is-ready" aria-hidden="true">✓</span>
+                    <strong>{{ st.title }}</strong>
+                    <span class="stage2-step-res">{{ st.resultText || (st.state === "skipped" ? "已跳过" : "已完成") }}</span>
+                    <span v-if="st.durationLabel" class="stage2-step-dur">{{ st.durationLabel }}</span>
+                  </li>
+                </ul>
+              </div>
+
+              <!-- Expandable Per-Card List (Ordered: Cover -> Doc Group Order -> Group CardIds) -->
+              <div v-if="stage2CardsExpanded && orderedStage2Cards.length" class="stage2-subpanel">
+                <ul class="stage2-card-list">
+                  <li
+                    v-for="item in orderedStage2Cards"
+                    :key="item.cardId"
+                    class="stage2-card-row"
+                    :class="`is-${item.displayState}`"
+                  >
+                    <span class="stage2-mark" :class="`is-${item.displayState}`" aria-hidden="true">
+                      <template v-if="item.displayState === 'ready'">✓</template>
+                      <template v-else-if="item.displayState === 'failed'">!</template>
+                      <span v-else-if="item.displayState === 'running'" class="ai-pulse-dot" />
+                      <template v-else>○</template>
+                    </span>
+                    <span class="stage2-card-id">{{ item.label }}</span>
+                    <span class="stage2-card-name">{{ item.name }}</span>
+                    <span class="stage2-card-status">
+                      <template v-if="item.displayState === 'ready'">
+                        {{
+                          item.isCover
+                            ? "已就绪"
+                            : `${formatRatioZh(item.ratio, item.isCover, item.cardType)} · ${formatCardTypeZh(item.cardType)} · 已就绪`
+                        }}
+                      </template>
+                      <template v-else-if="item.displayState === 'running'">设计并生成提示词中</template>
+                      <template v-else-if="item.displayState === 'legacy_pending'">待完成</template>
+                      <template v-else-if="item.displayState === 'failed'">失败</template>
+                      <template v-else>等待处理</template>
+                    </span>
+                    <button
+                      v-if="item.displayState === 'ready' && item.card"
+                      type="button"
+                      class="ghost stage2-card-act"
+                      @click="openDrawerForCard(item.card)"
+                    >
+                      查看方案
+                    </button>
+                    <button
+                      v-else-if="item.displayState === 'failed'"
+                      type="button"
+                      class="error stage2-card-act"
+                      @click="retryJobUnit('card', item.cardId)"
+                    >
+                      重试此卡
+                    </button>
+                    <p v-if="item.displayState === 'failed' && item.error" class="stage2-card-err">
+                      {{ item.error }}
+                    </p>
+                  </li>
+                </ul>
               </div>
             </div>
 
             <!-- Completed Job but Article Refresh Failed Bar -->
             <div v-if="completedSyncFailed && jobStatus?.status === 'completed'" class="ai-done-bar is-warn">
-              <strong style="color: var(--warn)">排版已完成，文章刷新失败</strong>
+              <strong style="color: var(--warn)">排版已完成，正文尚未同步</strong>
               <span style="color: var(--ink-2)">
-                后台排版已完成，当前页面尚未同步最新正文，请手动重新加载（不会覆盖未保存编辑）。
+                后台排版已完成，当前页面尚未同步最新正文，请点击「重新同步正文」（不会覆盖未保存编辑）。
               </span>
               <i class="spacer" />
-              <button type="button" class="primary" :disabled="reloadingArticle" @click="reloadCompletedArticle">
-                {{ reloadingArticle ? "加载中…" : "重新加载" }}
+              <button type="button" class="primary" :disabled="syncingLayoutArticle" @click="resyncLayoutArticle">
+                {{ syncingLayoutArticle ? "同步中…" : "重新同步正文" }}
               </button>
             </div>
 
             <!-- Non-intrusive Completion Summary Bar -->
             <div v-if="showDoneSummary && !completedSyncFailed && jobStatus?.status === 'completed'" class="ai-done-bar">
-              <strong style="color: var(--green)">✓ AI 排版完成</strong>
+              <strong style="color: var(--green)">✓ 正文和 {{ jobStatus.promptsTotal }} 张卡的提示词已就绪</strong>
               <span v-if="doneDiffStats" style="color: var(--ink-2)">
-                润色 {{ doneDiffStats.polishedCount }} 段中文 · 补译 {{ doneDiffStats.translatedCount }} 段英文 · 规划 {{ doneDiffStats.hasCover ? "1 封面 + " : "" }}{{ doneDiffStats.bodyCardCount }} 正文图
-              </span>
-              <span v-else style="color: var(--ink-2)">
-                全篇中文整理、英文对照与配图提示词已就绪
+                润色 {{ doneDiffStats.polishedCount }} 段 · 补译 {{ doneDiffStats.translatedCount }} 段 · 含 {{ doneDiffStats.hasCover ? "1 封面 + " : "" }}{{ doneDiffStats.bodyCardCount }} 张正文图提示词（图片需由你确认后生图）
               </span>
               <i class="spacer" />
+              <button
+                v-if="stage1CompletedSteps.length"
+                type="button"
+                class="ghost"
+                @click="stage2StepsExpanded = !stage2StepsExpanded"
+              >
+                {{ stage2StepsExpanded ? "收起步骤" : "查看已完成步骤" }}
+              </button>
               <button type="button" class="primary" @click="showDiffModal = true">
                 对照原稿
               </button>
               <button type="button" class="ghost" aria-label="关闭完成条" @click="showDoneSummary = false">
                 ×
               </button>
+              <div v-if="stage2StepsExpanded && stage1CompletedSteps.length" class="stage2-subpanel" style="width: 100%">
+                <ul class="stage2-step-list">
+                  <li v-for="st in stage1CompletedSteps" :key="st.id" class="stage2-step-row">
+                    <span class="stage2-mark is-ready" aria-hidden="true">✓</span>
+                    <strong>{{ st.title }}</strong>
+                    <span class="stage2-step-res">{{ st.resultText || (st.state === "skipped" ? "已跳过" : "已完成") }}</span>
+                    <span v-if="st.durationLabel" class="stage2-step-dur">{{ st.durationLabel }}</span>
+                  </li>
+                </ul>
+              </div>
             </div>
+
+            <!-- Persistent Pacing Issues Panel (Separated from Import Warnings, Viewable After Dismissing Done Bar) -->
+            <details
+              v-if="visiblePacingIssues.items.length"
+              :open="pacingPanelExpanded"
+              class="pacing-issues-box"
+              @toggle="pacingPanelExpanded = ($event.target as HTMLDetailsElement).open"
+            >
+              <summary class="pacing-issues-summary">
+                <strong>
+                  配图节奏建议（{{ visiblePacingIssues.items.length }} 条）
+                </strong>
+                <span v-if="visiblePacingIssues.isHistorical" class="pacing-hist-tag">排版时的建议</span>
+              </summary>
+              <ul class="pacing-issues-list">
+                <li v-for="(pi, pIdx) in visiblePacingIssues.items" :key="`${pi.code}_${pIdx}`">
+                  <span>{{ pi.message }}</span>
+                  <button
+                    v-if="!visiblePacingIssues.isHistorical && (pi.groupId || pi.anchorId)"
+                    type="button"
+                    class="link"
+                    style="margin-left: 8px; font-size: 12px"
+                    @click="locatePacingIssue(pi)"
+                  >
+                    定位
+                  </button>
+                </li>
+              </ul>
+            </details>
 
             <!-- Full-Document Soft Prose Warnings (Non-Blocking) -->
             <details
@@ -1789,8 +2581,14 @@ watch(
                     {{ pn.msg }}
                   </strong>
                   <i class="spacer" />
-                  <button type="button" class="ghost" @click="dismissProseNote(pn.id)">知道了</button>
+                  <button type="button" class="ghost" @click="dismissProseNote(pn.nodeIds)">知道了</button>
                 </div>
+                <details v-if="pn.details && pn.details.length" style="margin-top: 6px; color: var(--muted)">
+                  <summary style="cursor: pointer">查看明细（{{ pn.details.length }} 条）</summary>
+                  <ul style="margin: 6px 0 0 18px; padding: 0">
+                    <li v-for="(dt, dti) in pn.details" :key="dti" style="margin-bottom: 4px">{{ dt }}</li>
+                  </ul>
+                </details>
                 <details v-if="pn.before" style="margin-top: 4px; color: var(--muted)">
                   <summary style="cursor: pointer">对照修正前</summary>
                   <p style="margin: 4px 0 0">{{ pn.before }}</p>
@@ -1990,18 +2788,22 @@ watch(
           </div>
         </div>
 
-          <!-- Two-Stage Frosted Agent Progress Overlay (Locks editor during Stage 1 & Stage 2) -->
+          <!-- Two-Stage Frosted Agent Progress Overlay (Locks editor until layout is synced & applied) -->
           <Transition name="agent-overlay">
             <AgentProgressOverlay
               v-if="showAgentOverlay && jobStatus"
               :job="jobStatus"
-              :progress-percent="aiProgressPercent"
+              :elapsed-ms="jobDisplayElapsedMs"
+              :step-elapsed-ms="jobStatus.stepElapsedMs || 0"
               :poll-failed="jobPollFailed"
               :refreshing="refreshingJobStatus"
               :article-refresh-failed="articleRefreshFailed"
+              :layout-sync-failed="layoutSyncFailed"
+              :syncing-article="syncingLayoutArticle"
               @leave="router.push('/')"
               @retry="(tt, tid) => retryJobUnit(tt, tid)"
               @refresh="refreshJobStatus"
+              @resync="resyncLayoutArticle"
               @dismiss="overlayDismissedJobId = jobStatus.id"
             />
           </Transition>
@@ -2022,30 +2824,55 @@ watch(
             <span class="ai-pulse-dot" />
             AI 排版中
           </span>
+          <button
+            type="button"
+            class="ghost preview-expand-btn"
+            :aria-pressed="previewExpanded ? 'true' : 'false'"
+            @click="togglePreviewExpanded()"
+          >
+            {{ previewExpanded ? "返回编辑" : "展开阅读" }}
+          </button>
         </div>
-        <div class="preview-scroll">
-          <div class="phone-frame" @click="onPreviewClick">
-            <div class="phone-article-header">
-              <h1>{{ titleInput }}</h1>
-              <p v-if="titleEnInput" class="en-sub">{{ titleEnInput }}</p>
-              <button
-                type="button"
-                class="byline byline-editable"
-                :class="{ 'is-empty': !authorInput.trim() }"
-                title="点击修改作者（对应公众号后台作者）"
-                @click="focusAuthorInput"
-              >
-                {{ authorInput.trim() || "未填写作者（点击填写）" }}
-              </button>
+        <div class="preview-scroll" :class="{ 'is-expanded': previewExpanded }">
+          <div class="phone-shell" :class="{ 'is-expanded': previewExpanded }">
+            <div ref="phoneViewportRef" class="phone-viewport" @click="onPreviewClick">
+              <div v-if="previewError && previewData" class="phone-refresh-alert" role="alert">
+                <span>{{ previewError }}，当前显示上次成功预览</span>
+                <button type="button" class="outline" :disabled="previewLoading" @click.stop="refreshPreview">
+                  {{ previewLoading ? "重试中…" : "重试" }}
+                </button>
+              </div>
+              <div class="phone-article">
+                <div class="phone-article-header">
+                  <h1>{{ titleInput }}</h1>
+                  <p v-if="titleEnInput" class="en-sub">{{ titleEnInput }}</p>
+                  <button
+                    type="button"
+                    class="byline byline-editable"
+                    :class="{ 'is-empty': !authorInput.trim() }"
+                    title="点击修改作者（对应公众号后台作者）"
+                    @click.stop="focusAuthorInput"
+                  >
+                    {{ authorInput.trim() || "未填写作者（点击填写）" }}
+                  </button>
+                </div>
+                <div v-if="previewData" class="phone-article-body" v-html="previewData.html" />
+                <div v-else-if="previewError" class="phone-state-box is-error" role="alert">
+                  <p>{{ previewError }}</p>
+                  <button type="button" class="outline" :disabled="previewLoading" @click.stop="refreshPreview">
+                    {{ previewLoading ? "加载中…" : "重新加载预览" }}
+                  </button>
+                </div>
+                <div v-else class="phone-state-box">正在渲染预览…</div>
+              </div>
             </div>
-            <div v-if="previewData" v-html="previewData.html" />
-            <div v-else style="color: #888; font-size: 13px">正在渲染预览…</div>
           </div>
         </div>
       </section>
     </div>
 
     <!-- Unified Right Artwork Drawer -->
+    <Transition name="review-dialog">
     <DrawDrawer
       v-if="article && drawCard"
       :card="drawCard"
@@ -2053,50 +2880,69 @@ watch(
       :all-cards="allActiveCards"
       :article-id="article.id"
       :revision="article.revision"
-      @close="drawCardId = null"
+      @close="handleCloseDrawDrawer"
       @updated="(a) => applyArticleState(a, false)"
-      @restored="(a) => { drawCardId = null; applyArticleState(a, true); }"
+      @restored="handleRestoredInDrawer"
       @switch-card="(c) => (drawCardId = c.id)"
       @generate-image="(c, p) => triggerCardImageGen(c, p)"
       @revise-card="handleReviseCard"
     />
+    </Transition>
 
     <!-- Whole-Paragraph Conversion Confirmation Modal -->
-    <ConvertModal
-      v-if="convertDialog"
-      :pair-ids="convertDialog.pairIds"
-      :preview-lines="convertDialog.previewLines"
-      :busy="convertBusy"
-      @close="convertDialog = null"
-      @confirm="confirmConvert"
-    />
+    <Transition name="modal-dialog">
+      <ConvertModal
+        v-if="convertDialog"
+        :pair-ids="convertDialog.pairIds"
+        :preview-lines="convertDialog.previewLines"
+        :busy="convertBusy"
+        @close="convertDialog = null"
+        @confirm="confirmConvert"
+      />
+    </Transition>
 
     <!-- Recovery Modal -->
-    <RecoveryModal
-      v-if="article && showRecovery"
-      :article-id="article.id"
-      :revision="article.revision"
-      @close="showRecovery = false"
-      @restored="(a) => { showRecovery = false; applyArticleState(a, true); }"
-    />
+    <Transition name="modal-dialog">
+      <RecoveryModal
+        v-if="article && showRecovery"
+        :article-id="article.id"
+        :revision="article.revision"
+        @close="showRecovery = false"
+        @restored="(a) => { showRecovery = false; applyArticleState(a, true); }"
+      />
+    </Transition>
+
+    <!-- Raw Input Viewer Modal -->
+    <Transition name="modal-dialog">
+      <RawInputModal
+        v-if="article && showRawInputModal"
+        :article-id="article.id"
+        @close="showRawInputModal = false"
+      />
+    </Transition>
 
     <!-- Before / After Diff Compare Modal -->
-    <DiffCompareModal
-      v-if="article && showDiffModal"
-      :article-id="article.id"
-      :revision="article.revision"
-      @close="showDiffModal = false"
-      @restored-group="(a) => applyArticleState(a, true)"
-    />
+    <Transition name="modal-dialog">
+      <DiffCompareModal
+        v-if="article && showDiffModal"
+        :article-id="article.id"
+        :revision="article.revision"
+        @close="showDiffModal = false"
+        @restored-group="(a) => applyArticleState(a, true)"
+      />
+    </Transition>
 
     <!-- Pre-flight & Export Modal -->
-    <PreflightModal
-      v-if="article && showPreflight"
-      :article="article"
-      @close="showPreflight = false"
-      @updated="(a) => applyArticleState(a, false)"
-      @open-draw="(c) => { showPreflight = false; drawCardId = c.id; }"
-      @locate-card="(cid) => { showPreflight = false; locateInEditor(cid); }"
-    />
+    <Transition name="modal-dialog">
+      <PreflightModal
+        v-if="article && showPreflight"
+        :article="article"
+        @close="showPreflight = false"
+        @updated="(a) => applyArticleState(a, false)"
+        @open-draw="handlePreflightOpenDraw"
+        @locate-card="(cid) => { showPreflight = false; locateInEditor(cid); }"
+        @focus-editor="handlePreflightFocusEditor"
+      />
+    </Transition>
   </div>
 </template>

@@ -34,13 +34,28 @@ const groupCards = computed<CardItem[]>(() => {
     .filter((c): c is CardItem => Boolean(c));
 });
 
-function isPromptGenerating(c: CardItem): boolean {
+function cardJobMeta(c: CardItem) {
   const js = bus?.jobStatus.value;
-  if (!js || js.invalidated) return false;
-  if (js.status !== "queued" && js.status !== "running") return false;
-  const meta = js.cards?.[c.id];
-  if (meta) return meta.status !== "done" && meta.status !== "failed";
-  return !c.prompt?.trim();
+  if (!js || js.invalidated) return null;
+  if (js.status !== "queued" && js.status !== "running" && js.status !== "partial_failed") return null;
+  return js.cards?.[c.id] || null;
+}
+
+function isPromptQueued(c: CardItem): boolean {
+  const meta = cardJobMeta(c);
+  if (!meta) return false;
+  return meta.status === "pending" && !meta.startedAt;
+}
+
+function isPromptRunning(c: CardItem): boolean {
+  const meta = cardJobMeta(c);
+  if (meta) return meta.status === "pending" && Boolean(meta.startedAt);
+  const js = bus?.jobStatus.value;
+  return Boolean(js && !js.invalidated && (js.status === "queued" || js.status === "running") && !c.prompt?.trim());
+}
+
+function isPromptGenerating(c: CardItem): boolean {
+  return isPromptQueued(c) || isPromptRunning(c);
 }
 
 function isSuggestRevising(c: CardItem): boolean {
@@ -72,15 +87,16 @@ function previewThumb(c: CardItem): string | null {
 }
 
 function statusText(c: CardItem): string {
-  if (isPromptGenerating(c)) return "撰写中…";
+  if (isPromptRunning(c)) return "设计并生成提示词中";
+  if (isPromptQueued(c)) return "等待处理";
   if (isSuggestRevising(c)) return "调整方案中…";
   if (isImageGenerating(c)) return "生图中…";
   if (hasPendingCandidate(c)) return "新图待采用";
   if (isSuggestError(c)) return "改图失败";
   if (isImageGenFailed(c)) return "生图失败";
-  if (c.state === "failed") return "提示词失败";
+  if (c.state === "failed" || cardJobMeta(c)?.status === "failed") return "提示词失败";
   if (c.state === "adopted" && c.imageUrl) return "已采用";
-  return "待制作";
+  return c.prompt?.trim() ? "提示词已就绪" : "待制作";
 }
 
 function isReady(c: CardItem): boolean {
@@ -111,7 +127,7 @@ function handleOpenDrawer(c: CardItem) {
 
 function handleQuickGenerate(c: CardItem, e: MouseEvent) {
   e.stopPropagation();
-  if (isPromptGenerating(c) || isSuggestRevising(c) || isImageGenerating(c)) return;
+  if (isPromptGenerating(c) || isSuggestRevising(c) || isImageGenerating(c) || !c.prompt?.trim()) return;
   bus?.onGenerateCardImage?.(c);
 }
 </script>
@@ -154,8 +170,11 @@ function handleQuickGenerate(c: CardItem, e: MouseEvent) {
           </span>
         </div>
         <p v-if="!isReady(c)" class="slot-summary" :class="{ 'is-error-text': isErrorState(c) || hasPendingCandidate(c) }">
-          <template v-if="isPromptGenerating(c)">
-            正在撰写生图提示词…
+          <template v-if="isPromptRunning(c)">
+            正在设计构图并生成生图提示词…
+          </template>
+          <template v-else-if="isPromptQueued(c)">
+            等待后台工作线程处理，无需手动操作…
           </template>
           <template v-else-if="isSuggestRevising(c)">
             正在按意见调整方案，完成后自动重绘…

@@ -1,5 +1,11 @@
-输入为 targetId、target、selectedSource、只读上下文、feedback、ipRules 与可用 refIds。只修改目标卡片，保留其他段落和卡片。
-根据反馈重写本卡设计，保持技术结论及中英文案对应：只要 availableRefs 非空，必须保留或补足至少 1 位 IP 角色出镜（refIds 不可清空）；对照 selectedSource、目标卡职责和图后双语说明 context.after 检查修改前后的知识完整性。保留事实、逻辑、方向、数值、单位和限定条件。用图形与精简双语灵活表达，中文和英文读者均能理解。不能把必要信息只写入不展示的 captionZh 或 captionEn；禁止在图中出现公众号品牌名、账号名或水印；若目标是封面，prompt 中必须明确 2.35:1 超宽横版公众号封面比例与纵向中间 20%～80% 安全区要求，构图可大胆创意化，文字聚焦文章标题即可。
+输入为 targetId、target（含当前 cardType、visualMode、name、summary、copy、refIds、ratio、prompt）、selectedSource、只读上下文 context（articleTitle、chapter、after、prevParagraph、nextParagraph、siblingCards）、feedback、ipRules 与可用 refIds。只修改目标卡片，不改写其他段落、卡片或原文覆盖范围。
+根据反馈重写本卡设计与提示词，严格保持既有 visualMode（inline 协同型可省略图内大标题并与相邻正文衔接；standalone 独立型保留完整对象、条件、顺序、单位与例外；旧卡 visualMode 为空时沿用原设计风格）。
+只要 availableRefs/refIds 非空，必须保留或补足至少 1 位 IP 角色出镜（refIds 不可清空），并用动作指向关键差异；对照 selectedSource、目标卡职责和 context.after 保证修改前后知识完整、中英文均可独立理解，不得把必要信息只写入不展示的 captionZh/captionEn，禁止出现公众号品牌名、账号名或水印。
+禁止互转类型：封面卡（cover）修改后 cardType 必须保持 "cover"；正文卡修改后严禁将 cardType 改为 "cover"。
+画幅与首行严格一致：
+- 封面固定 ratio="2.35:1"，prompt 明确写明 2.35:1 超宽横版公众号封面比例与纵向中间 20%～80% 安全区要求。
+- 四格漫画（comic）固定 ratio="1024x2320"，prompt 明确写明 1024×2320 单列四个等宽 16:9 横格。
+- 其他正文卡 ratio 仅允许精确填写 "3:2"（横版）、"1:1"（方形）或 "2:3"（竖版），且 prompt 第一行必须以固定画幅指令开头（「画幅 3:2 横版」、「画幅 1:1 方形」或「画幅 2:3 竖版」），与 ratio 字段及构图方向严格一致。
 返回 JSON 对象：targetId、changeSummary、replacement、warnings。
-replacement 严格复用逐卡输出结构（summary、captionZh、captionEn、cardType、ratio、refIds、copy、prompt、splitNeeded）。
-若用户要求改变原文覆盖范围、影响邻卡或增加卡片，先在 changeSummary 和 warnings 中返回建议与需重选范围，令 replacement 为 null，不擅自修改整篇。作者采纳前不替换已采用内容。
+replacement 严格复用逐卡输出结构（cardType、summary、captionZh、captionEn、ratio、refIds、copy、prompt、splitNeeded）。
+若用户要求改变原文覆盖范围、影响邻卡，或单卡在 350px 宽下已容纳不下需要拆成多张图（splitNeeded 需为 true），必须在 changeSummary 和 warnings 中返回清晰建议与需调整范围，令 replacement 为 null，禁止用不完整方案或空提示词覆盖原卡。作者采纳前不替换已采用内容。

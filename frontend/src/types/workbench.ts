@@ -7,6 +7,8 @@ export type CardType =
   | "checklist"
   | "scene";
 
+export type VisualMode = "inline" | "standalone";
+
 export type CardState = "pending" | "adopted" | "stale" | "failed";
 
 export type ReasoningEffortMode = "auto" | "none" | "low" | "high" | "max";
@@ -26,6 +28,8 @@ export interface AuthState {
   wechatConfigured?: boolean;
 }
 
+export type CardProgressState = "adopted" | "pending-adopt" | "generating" | "failed" | "stale" | "pending";
+
 export interface ArticleSummary {
   id: string;
   slug: string;
@@ -36,8 +40,25 @@ export interface ArticleSummary {
   status: string;
   coverUrl: string | null;
   coverReady: number;
+  coverState?: CardProgressState;
+  coverPendingAdopt?: number;
   bodyReady: number;
   bodyTotal: number;
+  bodyPendingAdopt?: number;
+  pendingAdoptCount?: number;
+  generatingCount?: number;
+  failedCount?: number;
+  staleCount?: number;
+  missingCardCount?: number;
+  missingOriginalCount?: number;
+  hasLayout?: boolean;
+  activeJobStatus?: string | null;
+  activeJobStage?: string | null;
+  activeJobLocked?: boolean;
+  latestPushStatus?: string | null;
+  latestPushAt?: string | null;
+  latestPushRevision?: number | null;
+  lastVerifiedPushAt?: string | null;
   updatedAt: string;
 }
 
@@ -67,6 +88,7 @@ export interface CardItem {
   isCover: boolean;
   cardNumber: number;
   cardType: CardType;
+  visualMode?: VisualMode | null;
   name: string;
   summary: string;
   captionZh: string;
@@ -139,6 +161,7 @@ export interface ArticleDetail {
   snapshotCount: number;
   latestPush: PushRecord | null;
   activeJob: Record<string, unknown> | null;
+  latestLayoutSummary?: LatestLayoutSummary | null;
 }
 
 export interface PreviewResponse {
@@ -152,11 +175,44 @@ export interface PreviewResponse {
   plainText: string;
 }
 
+export interface PreflightIssue {
+  kind?: "meta" | "job" | "cover" | "card" | "original_image" | "size" | string;
+  field?: string;
+  jobId?: string;
+  cardId?: string;
+  groupId?: string;
+  nodeId?: string;
+  cardNumber?: number;
+  cardName?: string;
+  state?: string;
+  hasPendingCandidate?: boolean;
+  isGenerating?: boolean;
+  latestGenFailed?: boolean;
+  hasPrompt?: boolean;
+  reason?: string;
+  message?: string;
+  src?: string;
+  [key: string]: unknown;
+}
+
 export interface PreflightResponse {
   ready: boolean;
   revision: number;
   htmlBytes: number;
-  issues: Record<string, unknown>[];
+  issues: PreflightIssue[];
+}
+
+export interface RawInputResponse {
+  articleId: string;
+  title: string;
+  sourceType: string;
+  filename: string;
+  createdAt: string;
+  rawText: string;
+  charCount: number;
+  lineCount: number;
+  warnings: string[];
+  missingImages: Array<Record<string, string>>;
 }
 
 export interface RecoveryItem {
@@ -288,6 +344,75 @@ export interface JobChunkStatus {
   error: string;
 }
 
+export type JobStepState = "pending" | "running" | "done" | "skipped" | "failed" | "cancelled";
+
+export interface JobStepItem {
+  id: "import" | "translate" | "plan" | "check" | "review" | "layout" | "cards" | "finish" | string;
+  state: JobStepState;
+  durationMs: number | null;
+  resultText?: string;
+  startedAt?: string | null;
+  finishedAt?: string | null;
+}
+
+export type JobReviewResult =
+  | "not_needed"
+  | "pending"
+  | "running"
+  | "kept"
+  | "applied"
+  | "skipped_budget"
+  | "failed_fallback";
+
+export interface JobReviewState {
+  attempted: boolean;
+  result: JobReviewResult | string;
+  triggers?: string[];
+  reason?: string;
+  startedAt?: string | null;
+  finishedAt?: string | null;
+}
+
+export interface PacingIssueItem {
+  code: string;
+  anchorId: string;
+  groupId: string | null;
+  position?: string;
+  message: string;
+}
+
+export interface JobDiagnostics {
+  totalCjk?: number;
+  convertedCjk?: number;
+  convertedRatio?: number;
+  groupCount?: number;
+  plannedBodyCards?: number;
+  finalBodyCards?: number;
+  splitCount?: number;
+}
+
+export interface JobCardProgress {
+  cardId: string;
+  groupId?: string | null;
+  isCover: boolean;
+  cardType?: CardType | string;
+  visualMode?: VisualMode | null;
+  name?: string;
+  status: "pending" | "done" | "failed" | "removed" | string;
+  error: string;
+  startedAt?: string | null;
+}
+
+export interface LatestLayoutSummary {
+  jobId: string;
+  layoutRevision: number | null;
+  pacingIssues: PacingIssueItem[];
+  review: JobReviewState;
+  diagnostics: JobDiagnostics;
+  steps: JobStepItem[];
+  completedAt: string;
+}
+
 export interface JobStatusResponse {
   id: string;
   articleId: string;
@@ -297,6 +422,10 @@ export interface JobStatusResponse {
   invalidated: boolean;
   stage: "translate" | "plan" | "cards" | "done";
   stageNotice?: string;
+  planDone?: boolean;
+  layoutRevision?: number | null;
+  textProfileId?: string;
+  textModel?: string;
   sectionsDone: number;
   sectionsTotal: number;
   promptsDone: number;
@@ -304,8 +433,14 @@ export interface JobStatusResponse {
   bodyAdopted: number;
   bodyTotal: number;
   coverReady: number;
+  steps?: JobStepItem[];
+  elapsedMs?: number;
+  stepElapsedMs?: number;
   chunks: JobChunkStatus[];
-  cards: Record<string, { cardId: string; isCover: boolean; status: string; error: string }>;
+  cards: Record<string, JobCardProgress>;
+  review?: JobReviewState;
+  pacingIssues?: PacingIssueItem[];
+  diagnostics?: JobDiagnostics;
   fullProseWarnings: string[];
   warnings: string[];
   errorCode: string;

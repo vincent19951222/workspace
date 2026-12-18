@@ -39,6 +39,15 @@ ALLOWED_LOG_FIELDS: frozenset[str] = frozenset(
         "error_code",
         "error_type",
         "http_status",
+        "total_cjk",
+        "converted_ratio",
+        "group_count",
+        "planned_card_count",
+        "final_card_count",
+        "split_count",
+        "review_result",
+        "pacing_issue_count",
+        "layout_revision",
     }
 )
 

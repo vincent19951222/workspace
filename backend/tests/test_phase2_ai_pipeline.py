@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import json
 from pathlib import Path
 from typing import Any, Callable
@@ -12,8 +13,10 @@ from fastapi.testclient import TestClient
 
 from app.ai.client import OpenAIResponsesClient
 from app.config import load_settings
+from app.importers.parser import make_bilingual_pair, parse_inline_to_tiptap, recover_single_paragraph_breaks
 from app.main import create_app
 from app.prose.checker import check_chinese_nodes
+from app.serializer.document import inline_nodes_to_markdown
 
 
 def _responses_ok(obj: dict[str, Any]) -> httpx.Response:
@@ -58,6 +61,64 @@ def _make_mock_env(
         ai_client_factory=lambda: OpenAIResponsesClient(settings, transport=transport, sleep_fn=lambda _: None),
     )
     return TestClient(app), app
+
+
+def test_layout_recovers_author_line_breaks_before_translation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    client, app = _make_mock_env(tmp_path, monkeypatch, lambda _: pytest.fail("不应调用真实模型"))
+    runner = app.state.job_runner
+    monkeypatch.setattr(runner._executor, "submit", lambda *args: None)
+    lines = [
+        "医院里的每一次诊断，最终都要变成一串编码。" * 3,
+        "不同字母就像是图书馆里不同楼层的分区。" * 3,
+        "下面我们再看看几个有趣的例子：",
+        "W61.62：例子一", "W56.22：例子二",
+        "说完例子，我们再回头看看实际使用的场景。" * 3,
+        "最后还需要核对编码有没有写对。" * 3,
+        "这就是为什么病案室的同事需要反复推敲。",
+    ]
+    # Markdown 一级标题后的单换行在导入时保存在同一个段落内。
+    art = client.post("/api/articles", json={"text": "# 编码的故事\n\n" + "\n".join(lines)}).json()
+    assert len(art["document"]["content"]) == 1
+    aid = art["id"]
+    job = client.post(f"/api/articles/{aid}/auto-layout").json()
+    saved = client.get(f"/api/articles/{aid}").json()
+    pairs = saved["document"]["content"]
+    assert len(pairs) == 7
+    assert job["baseRevision"] == saved["revision"]
+    assert "7 个正文段落" in job["steps"][0]["resultText"]
+    ids = [p["attrs"]["pairId"] for p in pairs]
+    assert ids[0] == art["document"]["content"][0]["attrs"]["pairId"]
+    assert len(set(ids)) == 7
+    parts = [inline_nodes_to_markdown(p["content"][0]["content"]) for p in pairs]
+    assert "\n".join(parts) == "\n".join(lines)
+    assert parts[3] == "\n".join(lines[3:5])
+    assert not recover_single_paragraph_breaks(saved["document"], saved["title"])
+
+
+def test_layout_respects_existing_structure_and_only_removes_matching_title() -> None:
+    title = "编码的故事"
+    body = "每一条记录都要经过仔细核对，确保内容能够准确对应。"
+    text = "\n".join([title, body, body, body])
+    pair = make_bilingual_pair(parse_inline_to_tiptap(text))
+    for existing_title, expected_count in [(title, 3), ("不同的标题", 4)]:
+        doc = {"content": [copy.deepcopy(pair)]}
+        assert recover_single_paragraph_breaks(doc, existing_title)
+        assert len(doc["content"]) == expected_count
+
+    edited = copy.deepcopy(pair)
+    edited["attrs"]["userEdited"] = True
+    for protected in [
+        edited,
+        make_bilingual_pair(parse_inline_to_tiptap(text), tag="blockquote"),
+        make_bilingual_pair(parse_inline_to_tiptap(text), parse_inline_to_tiptap("English.")),
+        make_bilingual_pair(parse_inline_to_tiptap(text.replace("记录", "**记录**"))),
+        make_bilingual_pair(parse_inline_to_tiptap(text.replace("\n", ""))),
+        make_bilingual_pair(parse_inline_to_tiptap(text.replace("。", "，"))),
+    ]:
+        doc = {"content": [protected]}
+        before = copy.deepcopy(doc)
+        assert not recover_single_paragraph_breaks(doc, title)
+        assert doc == before
 
 
 def test_prose_check_exempts_hit_whitelist_and_english_punctuation() -> None:
@@ -341,24 +402,42 @@ def test_section_failure_single_retry_user_edit_guard_and_restore_invalidation(
             return _responses_ok({"titleZh": payload["titleZh"], "titleEn": "Demo EN", "blocks": blocks_out, "warnings": []})
 
         if "paragraphs" in payload and "protectedIds" in payload:
+            first_pid = payload["paragraphs"][0]["id"]
             return _responses_ok(
                 {
                     "cover": {"type": "cover", "goal": "封面", "roles": ["elder"], "copy": [["标题", "Title"]]},
-                    "groups": [],
+                    "groups": [
+                        {
+                            "sourceIds": [first_pid],
+                            "after": ["", ""],
+                            "cards": [
+                                {
+                                    "type": "info",
+                                    "name": "第一节要点",
+                                    "goal": "说明第一节内容",
+                                    "roles": ["robot"],
+                                    "copy": [["要点", "Key point"]],
+                                }
+                            ],
+                        }
+                    ],
                     "warnings": [],
                 }
             )
 
         if "card" in payload:
+            is_cover = payload["card"]["type"] == "cover"
             return _responses_ok(
                 {
-                    "summary": "封面提示词",
-                    "captionZh": "标题",
-                    "captionEn": "Title",
-                    "ratio": "2.35:1",
-                    "refIds": ["elder"],
-                    "copy": [["标题", "Title"]],
-                    "prompt": "2.35:1 暖色手绘封面，老师傅在医院信息科工作台前微笑，无水印。",
+                    "summary": "封面提示词" if is_cover else "第一节要点图",
+                    "captionZh": "标题" if is_cover else "要点",
+                    "captionEn": "Title" if is_cover else "Key point",
+                    "ratio": "2.35:1" if is_cover else "3:2",
+                    "refIds": ["elder"] if is_cover else ["robot"],
+                    "copy": [["标题", "Title"]] if is_cover else [["要点", "Key point"]],
+                    "prompt": "2.35:1 暖色手绘封面，老师傅在医院信息科工作台前微笑，无水印。"
+                    if is_cover
+                    else "3:2 横版信息图，小机器人指向核心要点。",
                     "splitNeeded": False,
                     "splitReason": "",
                     "warnings": [],
@@ -566,12 +645,22 @@ def test_long_paragraph_split_and_ratio_guardrail(
             protected_ids=set(),
         )
 
-    # 2. 校验器对 >=400 字文章拦截过保守 (<35%) 与过激进 (>65%) 规划
+    # 2. 校验器按篇幅下限校验图数（600 字分档最少 2 张）：零图拒绝、少图无理由拒绝、高占比不触发重试
     cjk_map = {"p1": 120, "p2": 120, "p3": 120, "p4": 120, "p5": 120}
     base_cover = {"type": "cover", "goal": "封面", "roles": ["elder"], "copy": [["标题", "Title"]]}
     one_card = [{"type": "info", "name": "卡片", "goal": "讲解", "roles": ["robot"], "copy": [["结论", "Point"]]}]
 
-    with pytest.raises(AIValidationError, match="占比偏低"):
+    with pytest.raises(AIValidationError, match="不能规划 0 张"):
+        validate_full_plan(
+            {"cover": base_cover, "groups": [], "ratioReason": "试图零图", "warnings": []},
+            ordered_pair_ids=list(cjk_map.keys()),
+            protected_ids=set(),
+            available_roles={"elder", "robot"},
+            doc_node_order=list(cjk_map.keys()),
+            pair_cjk_map=cjk_map,
+        )
+
+    with pytest.raises(AIValidationError, match="低于篇幅下限"):
         validate_full_plan(
             {"cover": base_cover, "groups": [{"sourceIds": ["p1"], "after": ["承接", "Next"], "cards": one_card}], "warnings": []},
             ordered_pair_ids=list(cjk_map.keys()),
@@ -581,21 +670,24 @@ def test_long_paragraph_split_and_ratio_guardrail(
             pair_cjk_map=cjk_map,
         )
 
-    with pytest.raises(AIValidationError, match="占比过高"):
-        validate_full_plan(
-            {
-                "cover": base_cover,
-                "groups": [{"sourceIds": ["p1", "p2", "p3", "p4"], "after": ["承接", "Next"], "cards": one_card}],
-                "warnings": [],
-            },
-            ordered_pair_ids=list(cjk_map.keys()),
-            protected_ids=set(),
-            available_roles={"elder", "robot"},
-            doc_node_order=list(cjk_map.keys()),
-            pair_cjk_map=cjk_map,
-        )
+    high_ratio_ok = validate_full_plan(
+        {
+            "cover": base_cover,
+            "groups": [
+                {"sourceIds": ["p1", "p2"], "after": ["承接", "Next"], "cards": one_card},
+                {"sourceIds": ["p3", "p4"], "after": ["", ""], "cards": one_card},
+            ],
+            "warnings": [],
+        },
+        ordered_pair_ids=list(cjk_map.keys()),
+        protected_ids=set(),
+        available_roles={"elder", "robot"},
+        doc_node_order=list(cjk_map.keys()),
+        pair_cjk_map=cjk_map,
+    )
+    assert len(high_ratio_ok["groups"]) == 2
 
-    # 3. 端到端验证：阶段 1 拆段 + 阶段 2 首次超 65% 被拦截后定向重试收敛到 ~50% + diff 正确归组
+    # 3. 端到端验证：阶段 1 拆段 + 阶段 2 首次少图无理由被拦截后定向重试收敛 + diff 正确归组
     plan_attempts = {"n": 0}
     seen_budget: dict[str, Any] = {}
     chapters = []
@@ -629,20 +721,31 @@ def test_long_paragraph_split_and_ratio_guardrail(
             plan_attempts["n"] += 1
             pids = [p["id"] for p in payload["paragraphs"]]
             if plan_attempts["n"] == 1:
-                # 首次故意选 4/5 段（>65%），触发护栏定向重试
-                chosen = pids[:4]
-            else:
-                # 重试后选中间 2 段（约 45%~55%）
-                chosen = pids[2:4]
+                # 首次仅给 1 张图且不填 ratioReason，触发少图护栏定向重试
+                return _responses_ok(
+                    {
+                        "cover": base_cover,
+                        "articleType": "技术复盘",
+                        "headings": [],
+                        "headingReason": "",
+                        "dividerBeforeIds": [],
+                        "ratioReason": "",
+                        "groups": [{"sourceIds": pids[:2], "after": ["图后承接。", "Transition."], "cards": one_card}],
+                        "warnings": [],
+                    }
+                )
+            # 重试后给出少图说明并定位在联调章节
+            chosen = pids[2:4]
             return _responses_ok(
                 {
                     "cover": base_cover,
                     "articleType": "技术复盘",
-                    "headings": [] if not with_heading or plan_attempts["n"] == 1 else [
+                    "headings": [] if not with_heading else [
                         {"beforeId": pids[2], "zh": "联调现场的两个难题", "en": "Two Integration Challenges"}
                     ],
                     "headingReason": "",
                     "dividerBeforeIds": [pids[4]] if with_heading else [],
+                    "ratioReason": "其余段落用文字更简明清晰。",
                     "groups": [{"sourceIds": chosen, "after": ["图后承接。", "Transition."], "cards": one_card}],
                     "warnings": [],
                 }
@@ -774,7 +877,7 @@ def test_layout_explained_ratio_and_bilingual_after() -> None:
                                   available_roles={"robot"}, doc_node_order=ids,
                                   pair_cjk_map=dict.fromkeys(ids, 100))
 
-    assert "20%" in validate()["warnings"][0]
+    assert any("少图依据" in w for w in validate()["warnings"])
     assert plan["signatureId"] == "manuals"
     plan["signatureId"] = "unknown"
     with pytest.raises(AIValidationError, match="落款"):
@@ -794,7 +897,8 @@ def test_structure_boundaries_and_unsectioned_reason() -> None:
 
     ids = ["intro", "a", "b", "end"]
     structure = [{"id": sid, "kind": "p"} for sid in ids]
-    plan = {"cover": {"type": "cover"}, "groups": [], "warnings": [], "ratioReason": "保留完整操作流程"}
+    one_group = [{"sourceIds": ["a"], "after": ["", ""], "cards": [{"type": "info"}]}]
+    plan = {"cover": {"type": "cover"}, "groups": one_group, "warnings": [], "ratioReason": "保留完整操作流程"}
 
     def validate():
         return validate_full_plan(plan, ordered_pair_ids=ids, protected_ids=set(), available_roles=set(),
@@ -817,7 +921,7 @@ def test_structure_boundaries_and_unsectioned_reason() -> None:
     plan["groups"] = [{"sourceIds": ["a", "b"], "cards": [{"type": "info"}]}]
     with pytest.raises(AIValidationError, match="跨越新章节"):
         validate()
-    plan["groups"] = []
+    plan["groups"] = one_group
     structure.insert(2, {"id": "h", "kind": "bilingualHeading", "zh": heading["zh"]})
     with pytest.raises(AIValidationError, match="紧接标题"):
         validate()

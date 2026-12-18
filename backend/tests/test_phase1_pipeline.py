@@ -403,6 +403,18 @@ def test_hl7_sample_dropped_pairing_and_nested_inline_code(client: TestClient) -
     assert "`^`" not in prev["html"]
 
 
+def test_heading_badge_preserves_author_numbers(client: TestClient) -> None:
+    text = "# 接口联调\n\n## 01 设备接入\n\n正文。\n\n## 现场核对\n\n正文。\n\n## 查看结果\n\n### 明细"
+    aid = client.post("/api/articles", json={"text": text}).json()["id"]
+    html = client.get(f"/api/articles/{aid}/preview").json()["html"]
+    assert html.count("/api/assets/layout/robot-heading") == 3
+    assert html.count("01 设备接入") == 1
+    assert ">01</span>" not in html and ">02</span>" not in html
+    assert "<h3" in html
+    exported = client.get(f"/api/articles/{aid}/export?format=clean_md").content.decode("utf-8-sig")
+    assert "01 设备接入" in exported and "robot-heading" not in exported
+
+
 def test_layout_ip_notes_roundtrip_and_shared_images(client: TestClient) -> None:
     text = """# 师徒联调 · Field notes
 
@@ -430,9 +442,12 @@ def test_layout_ip_notes_roundtrip_and_shared_images(client: TestClient) -> None
     assert html.count("聊聊说明书里没写的那半截。") == 1
     assert html.count("/api/assets/layout/robot") == 2
     assert "普通引文。" in html and "[!MASTER]" not in html
-    for name in ("signature", "robot", "elder"):
+    for name in ("signature", "robot", "elder", "robot-heading"):
         res = client.get(f"/api/assets/layout/{name}")
         assert res.status_code == 200 and res.headers["content-type"] == "image/png"
+        if name == "robot-heading":
+            with Image.open(io.BytesIO(res.content)) as badge:
+                assert badge.size == (84, 72) and badge.format == "PNG"
     assert client.get("/api/assets/layout/other").status_code == 404
     exported = client.get(f"/api/articles/{aid}/export?format=clean_md").content.decode("utf-8-sig")
     assert "[!MASTER]" in exported and "[!ROBOT]" in exported

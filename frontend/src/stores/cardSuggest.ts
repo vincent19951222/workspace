@@ -82,11 +82,15 @@ export const useCardSuggestStore = defineStore("cardSuggest", () => {
       const res = await api.suggestCard(cardId, trimmed);
       if (entry.requestToken !== token) return false;
 
-      if (!res.replacement) {
+      if (!res.replacement || res.replacement.splitNeeded || !String(res.replacement.prompt || "").trim()) {
         entry.status = "scope_warn";
         entry.startedAt = null;
-        entry.changeSummary = res.changeSummary || "该修改涉及多段或邻卡调整，暂未自动修改。";
-        ui.showToast(`${label} 意见涉及范围调整，请查看提示`);
+        entry.changeSummary =
+          res.changeSummary ||
+          (res.replacement?.splitNeeded
+            ? "当前卡片信息过载，建议拆图或精简后再改，已保留原方案未覆盖。"
+            : "该修改涉及多段或邻卡调整，暂未自动修改。");
+        ui.showToast(`${label} 暂未覆盖原方案，请查看修改建议`);
         return false;
       }
 

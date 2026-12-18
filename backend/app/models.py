@@ -7,6 +7,7 @@ from pydantic import BaseModel, Field
 
 
 CardType = Literal["cover", "info", "comic", "compare", "flow", "checklist", "scene"]
+VisualMode = Literal["inline", "standalone"]
 CardState = Literal["pending", "adopted", "stale", "failed"]
 
 
@@ -50,6 +51,7 @@ class GroupRestoreRequest(BaseModel):
 class CardUpdateRequest(BaseModel):
     revision: int = Field(ge=1)
     cardType: CardType | None = None
+    visualMode: VisualMode | None = None
     name: str | None = None
     summary: str | None = None
     captionZh: str | None = None

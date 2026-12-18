@@ -8,6 +8,7 @@ import shutil
 import sqlite3
 import uuid
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any
 
 from fastapi import HTTPException, status
@@ -17,7 +18,12 @@ from .config import IP_ASSET_WHITELIST, Settings
 from .db import Database, utc_now
 from .image_gen_service import format_generation_record
 from .importers.parser import ImportResult, make_bilingual_pair
-from .serializer.document import inline_nodes_to_plain
+from .serializer.document import (
+    SerializedArticle,
+    has_meaningful_body_content,
+    inline_nodes_to_plain,
+    serialize_article,
+)
 from .wechat_config_service import resolve_effective_wechat_config
 
 
@@ -55,6 +61,7 @@ def _default_card_prompt(card_type: str, plain_text: str, note: str) -> str:
 
 
 def _card_row_to_dict(row: sqlite3.Row) -> dict[str, Any]:
+    row_keys = set(row.keys())
     return {
         "id": row["id"],
         "article_id": row["article_id"],
@@ -62,6 +69,7 @@ def _card_row_to_dict(row: sqlite3.Row) -> dict[str, Any]:
         "is_cover": bool(row["is_cover"]),
         "card_number": int(row["card_number"]),
         "card_type": row["card_type"],
+        "visual_mode": row["visual_mode"] if "visual_mode" in row_keys else None,
         "name": row["name"],
         "summary": row["summary"],
         "caption_zh": row["caption_zh"],
@@ -134,6 +142,34 @@ def load_article_bundle(conn: sqlite3.Connection, article_id: str) -> dict[str, 
         "SELECT * FROM jobs WHERE article_id = ? AND invalidated = 0 AND status IN ('queued','running','partial_failed') ORDER BY created_at DESC LIMIT 1",
         (article_id,),
     ).fetchone()
+    latest_completed_job = conn.execute(
+        "SELECT id, progress_json, updated_at FROM jobs WHERE article_id = ? AND invalidated = 0 AND status = 'completed' ORDER BY created_at DESC LIMIT 1",
+        (article_id,),
+    ).fetchone()
+    latest_layout_summary: dict[str, Any] | None = None
+    if latest_completed_job:
+        try:
+            comp_prog = json.loads(latest_completed_job["progress_json"] or "{}")
+            latest_layout_summary = {
+                "jobId": str(latest_completed_job["id"]),
+                "layoutRevision": comp_prog.get("layoutRevision"),
+                "pacingIssues": comp_prog.get("pacingIssues") or [],
+                "review": comp_prog.get("review") or {"attempted": False, "result": "not_needed"},
+                "diagnostics": comp_prog.get("diagnostics") or {},
+                "steps": [
+                    {
+                        "id": str(s.get("id") or ""),
+                        "state": str(s.get("state") or "pending"),
+                        "durationMs": s.get("durationMs"),
+                        "resultText": str(s.get("resultText") or ""),
+                    }
+                    for s in (comp_prog.get("steps") or [])
+                    if isinstance(s, dict)
+                ],
+                "completedAt": str(latest_completed_job["updated_at"]),
+            }
+        except ValueError:
+            latest_layout_summary = None
     gen_rows = conn.execute(
         """
         SELECT g.*
@@ -184,8 +220,60 @@ def load_article_bundle(conn: sqlite3.Connection, article_id: str) -> dict[str, 
         "snapshot_count": int(snap_count),
         "latest_push": dict(latest_push) if latest_push else None,
         "active_job": dict(active_job) if active_job else None,
+        "latest_layout_summary": latest_layout_summary,
         "latest_generations": latest_generations,
     }
+
+
+def format_bundle_latest_generations(bundle: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    """将 load_article_bundle 中的 latest_generations 格式化为按 cardId 索引的字典。"""
+    assets = bundle["assets"]
+    cards = bundle["cards"]
+    latest_gens = bundle.get("latest_generations") or {}
+    out: dict[str, dict[str, Any]] = {}
+    for cid, grow in latest_gens.items():
+        card = cards.get(cid)
+        if not card:
+            continue
+        out[cid] = format_generation_record(
+            grow,
+            asset_row=assets.get(grow["asset_id"]) if grow["asset_id"] else None,
+            card_asset_id=card["asset_id"],
+            card_plan_version=card["plan_version"],
+        )
+    return out
+
+
+def evaluate_preflight(
+    bundle: dict[str, Any],
+    assets_dir: Path,
+) -> tuple[SerializedArticle, list[dict[str, Any]]]:
+    """统一送稿预检评估（/preflight 与实际微信送稿共用，保持口径严格一致）。"""
+    art = bundle["article"]
+    latest_gens = format_bundle_latest_generations(bundle)
+    preview_ser = serialize_article(
+        article=art,
+        groups=bundle["groups"],
+        cards=bundle["cards"],
+        assets=bundle["assets"],
+        assets_dir=assets_dir,
+        mode="preview",
+        latest_generations=latest_gens,
+    )
+    issues: list[dict[str, Any]] = []
+    if not art["title"].strip():
+        issues.append({"kind": "meta", "field": "title", "message": "文章标题为空"})
+    if not art["author"].strip():
+        issues.append({"kind": "meta", "field": "author", "message": "文章署名为空"})
+    if not art["digest"].strip():
+        issues.append({"kind": "meta", "field": "digest", "message": "文章摘要为空"})
+    if not has_meaningful_body_content(preview_ser):
+        issues.append({"kind": "meta", "field": "body", "message": "正文为空"})
+    active_job = bundle.get("active_job")
+    if active_job and active_job.get("status") in ("queued", "running"):
+        issues.append({"kind": "job", "jobId": active_job["id"], "message": "仍有后台排版任务执行中"})
+    issues.extend(preview_ser.unresolved)
+    return preview_ser, issues
 
 
 def format_article_api_response(bundle: dict[str, Any]) -> dict[str, Any]:
@@ -214,6 +302,7 @@ def format_article_api_response(bundle: dict[str, Any]) -> dict[str, Any]:
                 "isCover": c["is_cover"],
                 "cardNumber": c["card_number"],
                 "cardType": c["card_type"],
+                "visualMode": c.get("visual_mode"),
                 "name": c["name"],
                 "summary": c["summary"],
                 "captionZh": c["caption_zh"],
@@ -282,6 +371,7 @@ def format_article_api_response(bundle: dict[str, Any]) -> dict[str, Any]:
         "snapshotCount": bundle["snapshot_count"],
         "latestPush": latest_push_dict,
         "activeJob": bundle["active_job"],
+        "latestLayoutSummary": bundle.get("latest_layout_summary"),
     }
 
 
@@ -527,41 +617,293 @@ def create_article_from_import(
         return format_article_api_response(bundle)
 
 
+def _classify_card_summary_state(
+    card_row: sqlite3.Row,
+    gen_row: sqlite3.Row | None,
+    valid_asset_ids: set[str],
+) -> tuple[str, bool, bool, bool, bool]:
+    """返回 (card_state_key, is_pending_adopt, is_generating, is_failed, is_stale)。"""
+    gen_status = str(gen_row["status"]) if gen_row is not None else ""
+    gen_asset_id = gen_row["asset_id"] if gen_row is not None else None
+    gen_plan_ver = int(gen_row["plan_version"]) if gen_row is not None else None
+    card_asset_id = card_row["asset_id"]
+    card_plan_ver = int(card_row["plan_version"])
+
+    is_generating = gen_status in ("queued", "running")
+    is_pending_adopt = bool(
+        gen_row is not None
+        and gen_status == "completed"
+        and gen_asset_id
+        and str(gen_asset_id) in valid_asset_ids
+        and gen_asset_id != card_asset_id
+        and gen_plan_ver == card_plan_ver
+    )
+    is_failed = bool(card_row["state"] == "failed" or (gen_status == "failed" and not is_pending_adopt))
+    is_stale = bool(
+        card_row["state"] == "stale"
+        and not is_generating
+        and not is_pending_adopt
+        and not is_failed
+    )
+    is_adopted = bool(
+        card_row["state"] == "adopted"
+        and card_asset_id
+        and str(card_asset_id) in valid_asset_ids
+    )
+
+    if is_generating:
+        key = "generating"
+    elif is_pending_adopt:
+        key = "pending-adopt"
+    elif is_failed:
+        key = "failed"
+    elif is_stale:
+        key = "stale"
+    elif is_adopted:
+        key = "adopted"
+    else:
+        key = "pending"
+    return key, is_pending_adopt, is_generating, is_failed, is_stale
+
+
 def list_articles(db: Database, *, q: str = "") -> list[dict[str, Any]]:
     conn = db.connect()
     try:
         rows = conn.execute("SELECT * FROM articles ORDER BY updated_at DESC").fetchall()
-        results: list[dict[str, Any]] = []
         q_low = q.strip().lower()
-        for row in rows:
-            if q_low and q_low not in row["title"].lower() and q_low not in row["author"].lower():
-                continue
-            aid = row["id"]
-            cards = conn.execute(
-                """
-                SELECT c.* FROM cards c
-                LEFT JOIN figure_groups g ON c.group_id = g.id
-                WHERE c.article_id = ? AND (c.is_cover = 1 OR g.id IS NULL OR g.restored = 0)
-                """,
-                (aid,),
-            ).fetchall()
+        filtered_rows = [
+            row
+            for row in rows
+            if not q_low or q_low in row["title"].lower() or q_low in row["author"].lower()
+        ]
+        if not filtered_rows:
+            return []
+
+        article_ids = [str(r["id"]) for r in filtered_rows]
+        placeholders = ",".join("?" for _ in article_ids)
+
+        # 1. 批量拉取有效资产 ID 集合
+        assets_by_article: dict[str, set[str]] = {aid: set() for aid in article_ids}
+        for arow in conn.execute(
+            f"SELECT id, article_id FROM assets WHERE article_id IN ({placeholders})",
+            article_ids,
+        ).fetchall():
+            assets_by_article[str(arow["article_id"])].add(str(arow["id"]))
+
+        # 2. 批量拉取活动卡片（封面 + 未恢复图组的正文卡）
+        cards_by_article: dict[str, list[sqlite3.Row]] = {aid: [] for aid in article_ids}
+        for crow in conn.execute(
+            f"""
+            SELECT c.* FROM cards c
+            LEFT JOIN figure_groups g ON c.group_id = g.id
+            WHERE c.article_id IN ({placeholders})
+              AND (c.is_cover = 1 OR g.id IS NULL OR g.restored = 0)
+            ORDER BY c.is_cover DESC, c.card_number ASC
+            """,
+            article_ids,
+        ).fetchall():
+            cards_by_article[str(crow["article_id"])].append(crow)
+
+        # 3. 批量拉取每张卡的最新生图记录
+        latest_gen_by_card: dict[str, sqlite3.Row] = {}
+        for grow in conn.execute(
+            f"""
+            SELECT g.*
+            FROM image_generations g
+            INNER JOIN (
+                SELECT card_id, MAX(created_at) AS max_created
+                FROM image_generations
+                WHERE article_id IN ({placeholders})
+                GROUP BY card_id
+            ) latest
+            ON g.card_id = latest.card_id AND g.created_at = latest.max_created
+            WHERE g.article_id IN ({placeholders})
+            ORDER BY g.created_at DESC
+            """,
+            article_ids + article_ids,
+        ).fetchall():
+            cid = str(grow["card_id"])
+            if cid not in latest_gen_by_card:
+                latest_gen_by_card[cid] = grow
+
+        # 4. 批量拉取最近推送与最近已验证推送
+        latest_push_by_article: dict[str, sqlite3.Row] = {}
+        verified_push_by_article: dict[str, sqlite3.Row] = {}
+        for prow in conn.execute(
+            f"""
+            SELECT article_id, status, article_revision, updated_at, created_at
+            FROM pushes
+            WHERE article_id IN ({placeholders})
+            ORDER BY created_at DESC
+            """,
+            article_ids,
+        ).fetchall():
+            aid = str(prow["article_id"])
+            if aid not in latest_push_by_article:
+                latest_push_by_article[aid] = prow
+            if prow["status"] == "verified" and aid not in verified_push_by_article:
+                verified_push_by_article[aid] = prow
+
+        # 5. 批量拉取未失效的活跃/已完成排版任务
+        active_job_by_article: dict[str, sqlite3.Row] = {}
+        completed_job_articles: set[str] = set()
+        for jrow in conn.execute(
+            f"""
+            SELECT article_id, status, progress_json
+            FROM jobs
+            WHERE article_id IN ({placeholders})
+              AND invalidated = 0
+              AND status IN ('queued', 'running', 'partial_failed', 'completed')
+            ORDER BY created_at DESC
+            """,
+            article_ids,
+        ).fetchall():
+            aid = str(jrow["article_id"])
+            if jrow["status"] == "completed":
+                completed_job_articles.add(aid)
+            elif aid not in active_job_by_article:
+                active_job_by_article[aid] = jrow
+
+        results: list[dict[str, Any]] = []
+        for row in filtered_rows:
+            aid = str(row["id"])
+            valid_assets = assets_by_article[aid]
+            cards = cards_by_article[aid]
             cover = next((c for c in cards if c["is_cover"]), None)
             body_cards = [c for c in cards if not c["is_cover"]]
-            body_ready = sum(1 for c in body_cards if c["state"] == "adopted" and c["asset_id"])
-            cover_ready = 1 if (cover and cover["state"] == "adopted" and cover["asset_id"]) else 0
-            cover_url = f"/api/assets/{cover['asset_id']}?variant=compressed" if (cover and cover["asset_id"]) else None
-            latest_push = conn.execute(
-                "SELECT status, wechat_media_id FROM pushes WHERE article_id = ? ORDER BY created_at DESC LIMIT 1",
-                (aid,),
-            ).fetchone()
-            if latest_push and latest_push["status"] in ("unknown", "created_readback_failed", "created_pending_readback"):
+
+            body_ready = 0
+            body_pending_adopt = 0
+            cover_ready = 0
+            cover_pending_adopt = 0
+            cover_state = "pending"
+            pending_adopt_count = 0
+            generating_count = 0
+            failed_count = 0
+            stale_count = 0
+            missing_card_count = 0
+
+            if cover is not None:
+                c_key, c_pend, c_gen, c_fail, c_stale = _classify_card_summary_state(
+                    cover, latest_gen_by_card.get(str(cover["id"])), valid_assets
+                )
+                cover_state = c_key
+                if cover["state"] == "adopted" and cover["asset_id"] and str(cover["asset_id"]) in valid_assets:
+                    cover_ready = 1
+                if c_pend:
+                    cover_pending_adopt = 1
+                    pending_adopt_count += 1
+                if c_gen:
+                    generating_count += 1
+                if c_fail:
+                    failed_count += 1
+                if c_stale:
+                    stale_count += 1
+                if c_key == "pending":
+                    missing_card_count += 1
+
+            for c in body_cards:
+                b_key, b_pend, b_gen, b_fail, b_stale = _classify_card_summary_state(
+                    c, latest_gen_by_card.get(str(c["id"])), valid_assets
+                )
+                if c["state"] == "adopted" and c["asset_id"] and str(c["asset_id"]) in valid_assets:
+                    body_ready += 1
+                if b_pend:
+                    body_pending_adopt += 1
+                    pending_adopt_count += 1
+                if b_gen:
+                    generating_count += 1
+                if b_fail:
+                    failed_count += 1
+                if b_stale:
+                    stale_count += 1
+                if b_key == "pending":
+                    missing_card_count += 1
+
+            cover_url = None
+            if cover is not None:
+                c_gen_row = latest_gen_by_card.get(str(cover["id"]))
+                if cover_pending_adopt and c_gen_row is not None and c_gen_row["asset_id"]:
+                    cover_url = f"/api/assets/{c_gen_row['asset_id']}?variant=compressed"
+                elif cover["asset_id"] and str(cover["asset_id"]) in valid_assets:
+                    cover_url = f"/api/assets/{cover['asset_id']}?variant=compressed"
+
+            # 解析文档以统一判断「是否已排版」与「原稿缺图数」（与 WorkbenchView.hasAiLayout 口径一致）
+            doc_has_bilingual = False
+            missing_original_count = 0
+            try:
+                doc = json.loads(row["document_json"] or "{}")
+                for node in doc.get("content") or []:
+                    ntype = node.get("type")
+                    attrs = node.get("attrs") or {}
+                    if ntype in ("bilingualPair", "bilingualHeading") and attrs.get("enReady"):
+                        doc_has_bilingual = True
+                    elif ntype == "originalImage":
+                        orig_aid = attrs.get("assetId")
+                        if not orig_aid or str(orig_aid) not in valid_assets:
+                            missing_original_count += 1
+            except ValueError:
+                pass
+
+            active_job = active_job_by_article.get(aid)
+            active_job_status = str(active_job["status"]) if active_job is not None else None
+            active_job_stage: str | None = None
+            active_job_locked = False
+            if active_job is not None:
+                try:
+                    prog = json.loads(active_job["progress_json"] or "{}")
+                    raw_stage = prog.get("stage")
+                    active_job_stage = str(raw_stage) if raw_stage else None
+                    if active_job_status in ("queued", "running"):
+                        if "planDone" in prog:
+                            active_job_locked = not bool(prog.get("planDone"))
+                        else:
+                            active_job_locked = active_job_stage not in ("cards", "done")
+                except ValueError:
+                    if active_job_status in ("queued", "running"):
+                        active_job_locked = True
+
+            has_layout = bool(
+                (active_job_status in ("queued", "running"))
+                or len(body_cards) > 0
+                or doc_has_bilingual
+                or (aid in completed_job_articles and (len(body_cards) > 0 or doc_has_bilingual))
+            )
+
+            latest_push = latest_push_by_article.get(aid)
+            verified_push = verified_push_by_article.get(aid)
+            latest_push_status = str(latest_push["status"]) if latest_push is not None else None
+            latest_push_at = str(latest_push["updated_at"]) if latest_push is not None else None
+            latest_push_rev = int(latest_push["article_revision"]) if latest_push is not None else None
+            last_verified_push_at = str(verified_push["updated_at"]) if verified_push is not None else None
+
+            all_visuals_ready = (
+                cover_ready == 1
+                and body_ready == len(body_cards)
+                and pending_adopt_count == 0
+                and generating_count == 0
+                and failed_count == 0
+                and stale_count == 0
+                and missing_original_count == 0
+            )
+
+            if latest_push_status in ("unknown", "created_readback_failed", "created_pending_readback"):
                 st = "待核对"
-            elif latest_push and latest_push["status"] == "verified":
-                st = "已推草稿"
-            elif cover_ready == 1 and (len(body_cards) == 0 or body_ready == len(body_cards)):
-                st = "待推送"
+            elif active_job_status in ("queued", "running"):
+                st = "排版中"
+            elif pending_adopt_count > 0 or stale_count > 0:
+                st = "待核对"
+            elif generating_count > 0:
+                st = "生图中"
+            elif failed_count > 0:
+                st = "有失败"
+            elif all_visuals_ready:
+                st = "已推草稿" if latest_push_status == "verified" else "待推送"
+            elif not has_layout and len(body_cards) == 0 and cover_ready == 0:
+                st = "待整理"
             else:
                 st = "待配图"
+
             results.append(
                 {
                     "id": aid,
@@ -573,8 +915,25 @@ def list_articles(db: Database, *, q: str = "") -> list[dict[str, Any]]:
                     "status": st,
                     "coverUrl": cover_url,
                     "coverReady": cover_ready,
+                    "coverState": cover_state,
+                    "coverPendingAdopt": cover_pending_adopt,
                     "bodyReady": body_ready,
                     "bodyTotal": len(body_cards),
+                    "bodyPendingAdopt": body_pending_adopt,
+                    "pendingAdoptCount": pending_adopt_count,
+                    "generatingCount": generating_count,
+                    "failedCount": failed_count,
+                    "staleCount": stale_count,
+                    "missingCardCount": missing_card_count,
+                    "missingOriginalCount": missing_original_count,
+                    "hasLayout": has_layout,
+                    "activeJobStatus": active_job_status,
+                    "activeJobStage": active_job_stage,
+                    "activeJobLocked": active_job_locked,
+                    "latestPushStatus": latest_push_status,
+                    "latestPushAt": latest_push_at,
+                    "latestPushRevision": latest_push_rev,
+                    "lastVerifiedPushAt": last_verified_push_at,
                     "updatedAt": row["updated_at"],
                 }
             )
@@ -858,15 +1217,17 @@ def create_figure_group(
             cap_en = spec.get("captionEn") or ""
             cprompt = spec.get("prompt") or _default_card_prompt(resolved_type, combined_zh, note)
             copy_items = spec.get("copyItems") or [[cap_zh, cap_en]]
+            raw_vmode = spec.get("visualMode") if "visualMode" in spec else spec.get("visual_mode")
+            visual_mode = raw_vmode if raw_vmode in {"inline", "standalone"} else None
 
             conn.execute(
                 """
                 INSERT INTO cards (
-                    id, article_id, group_id, is_cover, card_number, card_type,
+                    id, article_id, group_id, is_cover, card_number, card_type, visual_mode,
                     name, summary, caption_zh, caption_en, copy_json, ref_ids_json,
                     ratio, prompt, asset_id, state, source_revision, plan_version,
                     created_at, updated_at
-                ) VALUES (?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, 'pending', ?, 1, ?, ?)
+                ) VALUES (?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, 'pending', ?, 1, ?, ?)
                 """,
                 (
                     cid,
@@ -874,6 +1235,7 @@ def create_figure_group(
                     group_id,
                     cnum,
                     resolved_type,
+                    visual_mode,
                     cname,
                     csummary,
                     cap_zh,
@@ -965,6 +1327,7 @@ def update_card(
     *,
     expected_revision: int,
     card_type: str | None = None,
+    visual_mode: str | None = None,
     name: str | None = None,
     summary: str | None = None,
     caption_zh: str | None = None,
@@ -982,6 +1345,35 @@ def update_card(
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail={"code": "CARD_NOT_FOUND", "message": "配图卡片不存在。"})
         article_id = crow["article_id"]
         _check_revision(conn, article_id, expected_revision)
+
+        is_cover = bool(crow["is_cover"])
+        if card_type is not None:
+            if is_cover and card_type != "cover":
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail={"code": "CARD_TYPE_LOCKED", "message": "封面卡片不能改为正文配图类型。"},
+                )
+            if not is_cover and card_type == "cover":
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail={"code": "CARD_TYPE_LOCKED", "message": "正文配图卡片不能改为封面类型。"},
+                )
+
+        cur_visual_mode = crow["visual_mode"] if "visual_mode" in crow.keys() else None
+        if visual_mode is not None:
+            if is_cover:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail={"code": "VISUAL_MODE_INVALID", "message": "封面卡片不支持设置正文表达模式。"},
+                )
+            if visual_mode not in {"inline", "standalone"}:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail={"code": "VISUAL_MODE_INVALID", "message": f"不支持的表达模式：{visual_mode}"},
+                )
+            new_visual_mode: str | None = visual_mode
+        else:
+            new_visual_mode = cur_visual_mode
 
         new_type = card_type or crow["card_type"]
         new_name = name if name is not None else crow["name"]
@@ -1001,6 +1393,10 @@ def update_card(
             (prompt is not None and prompt != crow["prompt"])
             or (card_type is not None and card_type != crow["card_type"])
             or (summary is not None and summary != crow["summary"])
+            or (ratio is not None and ratio != crow["ratio"])
+            or (copy_items is not None and new_copy_json != crow["copy_json"])
+            or (ref_ids is not None and new_ref_json != crow["ref_ids_json"])
+            or (visual_mode is not None and new_visual_mode != cur_visual_mode)
         )
 
         new_asset_id = crow["asset_id"]
@@ -1033,13 +1429,14 @@ def update_card(
         conn.execute(
             """
             UPDATE cards
-            SET card_type = ?, name = ?, summary = ?, caption_zh = ?, caption_en = ?,
+            SET card_type = ?, visual_mode = ?, name = ?, summary = ?, caption_zh = ?, caption_en = ?,
                 copy_json = ?, ref_ids_json = ?, ratio = ?, prompt = ?,
                 asset_id = ?, state = ?, plan_version = ?, updated_at = ?
             WHERE id = ?
             """,
             (
                 new_type,
+                new_visual_mode,
                 new_name,
                 new_summary,
                 new_cap_zh,
@@ -1061,6 +1458,39 @@ def update_card(
         )
         bundle = load_article_bundle(conn, article_id)
         return format_article_api_response(bundle)
+
+
+def get_raw_input(db: Database, article_id: str) -> dict[str, Any]:
+    """读取首次导入或粘贴时的只读原始文本记录。"""
+    conn = db.connect()
+    try:
+        art_row = conn.execute("SELECT id, title FROM articles WHERE id = ?", (article_id,)).fetchone()
+        if not art_row:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail={"code": "ARTICLE_NOT_FOUND", "message": "稿件不存在或已被删除。"},
+            )
+        raw_row = conn.execute("SELECT * FROM raw_inputs WHERE article_id = ?", (article_id,)).fetchone()
+        if not raw_row:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail={"code": "RAW_NOT_FOUND", "message": "未找到首次导入的原文记录。"},
+            )
+        raw_text = raw_row["raw_text"] or ""
+        return {
+            "articleId": article_id,
+            "title": art_row["title"],
+            "sourceType": raw_row["source_type"] or "text",
+            "filename": raw_row["filename"] or "",
+            "createdAt": raw_row["created_at"],
+            "rawText": raw_text,
+            "charCount": len(raw_text),
+            "lineCount": len(raw_text.splitlines()) if raw_text else 0,
+            "warnings": json.loads(raw_row["warnings_json"] or "[]"),
+            "missingImages": json.loads(raw_row["missing_images_json"] or "[]"),
+        }
+    finally:
+        conn.close()
 
 
 def get_recovery_history(db: Database, article_id: str) -> dict[str, Any]:
@@ -1196,14 +1626,17 @@ def restore_article(
                     ),
                 )
             for c in (target_cards or []):
+                restored_vmode = c.get("visual_mode")
+                if restored_vmode not in {"inline", "standalone"}:
+                    restored_vmode = None
                 conn.execute(
                     """
                     INSERT INTO cards (
-                        id, article_id, group_id, is_cover, card_number, card_type,
+                        id, article_id, group_id, is_cover, card_number, card_type, visual_mode,
                         name, summary, caption_zh, caption_en, copy_json, ref_ids_json,
                         ratio, prompt, asset_id, state, source_revision, plan_version,
                         created_at, updated_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         c["id"],
@@ -1212,6 +1645,7 @@ def restore_article(
                         1 if c.get("is_cover") else 0,
                         int(c.get("card_number", 0)),
                         c.get("card_type", "info"),
+                        None if c.get("is_cover") else restored_vmode,
                         c.get("name", ""),
                         c.get("summary", ""),
                         c.get("caption_zh", ""),
