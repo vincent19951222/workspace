@@ -47,6 +47,20 @@ def available_ip_refs() -> list[dict[str, str]]:
     return refs
 
 
+SPLIT_PROMPT_FILES: dict[str, str] = {
+    "card_prompt_split": "card_prompt_split.txt",
+    "card_revise_split": "card_revise_split.txt",
+}
+
+
+def load_split_prompt_instructions(prompt_key: str, *, db: Database | None = None) -> str:
+    """独立加载分区提示词（仅允许 card_prompt_split / card_revise_split，严禁调用 compose_instructions 混入 system 或双语图型规则）。"""
+    rel_file = SPLIT_PROMPT_FILES.get(prompt_key)
+    if not rel_file:
+        raise ValueError(f"不支持的分区提示词 key：{prompt_key}")
+    return load_prompt_text(rel_file, db=db)
+
+
 def compose_instructions(
     stage_file: str,
     *,

@@ -196,7 +196,7 @@ def test_t01_standard_sample_concurrency_started_at_and_out_of_order_completion(
         + "\n\n".join(f"第{i}段：{para_text}" for i in range(7, 13))
         + "\n"
     )
-    art = client.post("/api/articles", json={"text": md}).json()
+    art = client.post("/api/articles", json={"text": md, "readingLayout": "paired"}).json()
     aid = art["id"]
 
     # 异步启动任务以便观测并发中间态
@@ -323,7 +323,7 @@ def test_t09_backend_user_card_edit_and_group_restore_not_overwritten_by_late_wo
 
     client, app = _make_app(tmp_path, monkeypatch, handler)
     md = "# 竞态防线测试\n\n第一段用于卡一测试。\n\n第二段中间保留正文。\n\n第三段用于卡二恢复测试。\n"
-    art = client.post("/api/articles", json={"text": md}).json()
+    art = client.post("/api/articles", json={"text": md, "readingLayout": "paired"}).json()
     aid = art["id"]
 
     job = app.state.job_runner.start_auto_layout(aid, run_async=True)

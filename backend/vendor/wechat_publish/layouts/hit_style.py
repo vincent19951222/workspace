@@ -162,6 +162,73 @@ def english_paragraph(inner: str, compact: bool = False) -> str:
     return _el("p", style, {"lang": "en"}, inner)
 
 
+def english_split_paragraph(inner: str, compact: bool = False) -> str:
+    """Clean white-background long-form English paragraph for zh_then_en split layout."""
+    style = {
+        "fontFamily": EN_SANS, "fontSize": "15.5px", "lineHeight": "1.75",
+        "color": BODY, "letterSpacing": "0.005em", "overflowWrap": "anywhere",
+        "margin": 0 if compact else "0 0 18px",
+    }
+    return _el("p", style, {"lang": "en"}, inner)
+
+
+def english_section_banner(title_en: str = "", preview: bool = False) -> str:
+    """Strong visual divider marking the start of the full English half (WeChat-safe, no #id anchor)."""
+    top_rule = _el("section", {"height": "1px", "backgroundColor": LINE, "margin": "0 0 18px"})
+    badge = _el(
+        "span",
+        {
+            "display": "inline-block",
+            "padding": "4px 12px",
+            "backgroundColor": INK,
+            "color": WHITE,
+            "borderRadius": "999px",
+            "fontFamily": DIN,
+            "fontSize": "11.5px",
+            "fontWeight": 800,
+            "letterSpacing": "0.1em",
+            "borderBottom": f"2px solid {BRAND_RED}",
+        },
+        {"lang": "en"},
+        "ENGLISH VERSION",
+    )
+    heading = ""
+    if title_en.strip():
+        heading = _el(
+            "p",
+            {
+                "margin": "14px 0 0",
+                "fontFamily": EN_SANS,
+                "fontSize": "19px",
+                "lineHeight": "1.38",
+                "fontWeight": 800,
+                "color": INK,
+                "letterSpacing": "0.005em",
+            },
+            {"lang": "en"},
+            html.escape(title_en.strip()),
+        )
+    sub_rule = _el(
+        "section",
+        {"width": "42px", "height": "3px", "backgroundColor": BRAND_RED, "margin": "14px auto 0", "borderRadius": "2px"},
+    )
+    return _el(
+        "section",
+        {
+            "margin": "40px 0 26px",
+            "padding": "22px 16px 20px",
+            "backgroundColor": SURFACE,
+            "borderTop": f"2px solid {INK}",
+            "borderBottom": f"1px solid {LINE}",
+            "borderRadius": "8px",
+            "textAlign": "center",
+            "boxSizing": "border-box",
+        },
+        {"role": "region", "aria-label": "English Version"},
+        top_rule + badge + heading + sub_rule,
+    )
+
+
 def layout_src(name: str, preview: bool = False) -> str:
     return f"/api/assets/layout/{name}" if preview else LAYOUT_IMAGES[name].as_posix()
 
@@ -176,17 +243,23 @@ def divider(preview: bool = False) -> str:
                {"role": "separator"}, line + peek + line)
 
 
-def note(kind: str, inner: str, bilingual: bool, preview: bool = False) -> str:
+def note(kind: str, inner: str, bilingual: bool, preview: bool = False, *, lang: str = "both") -> str:
     elder = kind == "elder"
     name, translation = ("老师傅手记", "Field notes") if elder else ("小机器人问", "The robot asks")
     portrait = _el("img", {"display": "block", "width": "44px", "height": "auto"},
                    {"src": layout_src(kind, preview), "alt": "", "width": "44"})
     avatar = _el("section", {"width": "44px", "height": "44px", "overflow": "hidden",
                   "borderRadius": "50%", "marginRight": "10px"}, inner_html=portrait)
-    label = html.escape(name)
-    if bilingual:
-        label += _el("span", {"display": "block", "fontSize": "14px", "fontWeight": 500},
-                     {"lang": "en"}, translation)
+    if lang == "en":
+        label = _el("span", {"display": "block", "fontFamily": EN_SANS, "fontSize": "15.5px", "fontWeight": 800},
+                    {"lang": "en"}, translation)
+    elif lang == "zh":
+        label = html.escape(name)
+    else:
+        label = html.escape(name)
+        if bilingual:
+            label += _el("span", {"display": "block", "fontSize": "14px", "fontWeight": 500},
+                         {"lang": "en"}, translation)
     head = _el("section", {"display": "flex", "alignItems": "center", "marginBottom": "12px",
                 "color": "#694E46" if elder else "#17677A", "fontWeight": 800, "lineHeight": "1.4"},
                inner_html=avatar + _el("section", {}, inner_html=label))
@@ -204,18 +277,22 @@ SIGNATURES = {
 }
 
 
-def signature(bilingual: bool, src: str | None = None, *, signature_id: str = "manuals") -> str:
+def signature(bilingual: bool, src: str | None = None, *, signature_id: str = "manuals", lang: str = "both") -> str:
     copy = SIGNATURES[signature_id]
     illustration = _el("img", {"display": "block", "width": "178px", "maxWidth": "78%",
                        "height": "auto", "margin": "0 auto 16px"},
                       {"src": src or layout_src("signature"), "alt": "老师傅与小机器人喝茶", "width": "178"})
     brand = _el("p", {"margin": "0 0 8px", "fontSize": "20px", "fontWeight": 800,
                 "color": INK}, inner_html="HIT 扫地僧")
-    claim = _el("p", {"margin": 0, "fontSize": "15px", "fontWeight": 700,
-                "color": "#694E46"}, inner_html=copy["zh"])
-    if bilingual:
-        claim += _el("p", {"margin": "5px 0 0", "fontSize": "14px", "color": MUTED,
-                     "fontFamily": EN_SANS}, {"lang": "en"}, copy["en"])
+    if lang == "en":
+        claim = _el("p", {"margin": 0, "fontSize": "15px", "fontWeight": 700,
+                    "color": "#694E46", "fontFamily": EN_SANS}, {"lang": "en"}, copy["en"])
+    else:
+        claim = _el("p", {"margin": 0, "fontSize": "15px", "fontWeight": 700,
+                    "color": "#694E46"}, inner_html=copy["zh"])
+        if bilingual:
+            claim += _el("p", {"margin": "5px 0 0", "fontSize": "14px", "color": MUTED,
+                         "fontFamily": EN_SANS}, {"lang": "en"}, copy["en"])
     return _el("section", {"margin": "36px 0 0", "padding": "18px 0 10px", "textAlign": "center",
                "lineHeight": "1.55"}, inner_html=illustration + brand + claim)
 

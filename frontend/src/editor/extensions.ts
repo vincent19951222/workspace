@@ -1,4 +1,5 @@
 import { Extension, Mark, Node, mergeAttributes, type Editor } from "@tiptap/core";
+import { closeHistory } from "@tiptap/pm/history";
 import { Plugin, PluginKey, TextSelection, type EditorState, type Transaction } from "@tiptap/pm/state";
 import { Decoration, DecorationSet, type EditorView } from "@tiptap/pm/view";
 import { Fragment, Slice, type Node as PMNode } from "@tiptap/pm/model";
@@ -22,6 +23,30 @@ import { VueNodeViewRenderer } from "@tiptap/vue-3";
 import FigureGroupNodeView from "@/components/FigureGroupNodeView.vue";
 import OriginalImageNodeView from "@/components/OriginalImageNodeView.vue";
 import ProtectedTableNodeView from "@/components/ProtectedTableNodeView.vue";
+
+const BilingualBulletList = BulletList.extend({
+  addAttributes() {
+    return {
+      ...this.parent?.(),
+      id: { default: () => `list_${Math.random().toString(36).slice(2, 10)}` },
+      enItems: { default: null },
+      enSourceHash: { default: null },
+      enNeedsReview: { default: false },
+    };
+  },
+});
+
+const BilingualOrderedList = OrderedList.extend({
+  addAttributes() {
+    return {
+      ...this.parent?.(),
+      id: { default: () => `list_${Math.random().toString(36).slice(2, 10)}` },
+      enItems: { default: null },
+      enSourceHash: { default: null },
+      enNeedsReview: { default: false },
+    };
+  },
+});
 
 const CustomDocument = Document.extend({
   content:
@@ -62,6 +87,8 @@ export const BilingualHeading = Node.create({
     "div",
     mergeAttributes(HTMLAttributes, {
       class: "tt-bilingual-heading",
+      "data-heading-id": node.attrs.id || "",
+      "data-level": String(node.attrs.level || 2),
       "data-en-ready": node.attrs.enReady ? "true" : "false",
     }),
     0,
@@ -101,8 +128,15 @@ function genId(prefix: string): string {
   return `${prefix}_${Math.random().toString(36).slice(2, 10)}`;
 }
 
+export interface SplitPairResult {
+  ok: boolean;
+  keptEnOnFirst?: boolean;
+  firstPairId?: string;
+  secondPairId?: string;
+}
+
 /** 在当前 bilingualPair 处按光标拆段，或在块末尾插入新的 bilingualPair 段落组。 */
-export function splitOrInsertBilingualPair(editor: Editor): boolean {
+export function splitOrInsertBilingualPair(editor: Editor, onSplitWithEn?: () => void): boolean {
   const { state, view } = editor;
   const { $from } = state.selection;
   const topIndex = $from.index(0);
@@ -123,6 +157,7 @@ export function splitOrInsertBilingualPair(editor: Editor): boolean {
     const beforeFrag = zhNode.content.cut(0, zhOffset);
     const afterFrag = zhNode.content.cut(zhOffset);
     const enNode = topNode.childCount > 1 ? topNode.child(1) : enType.create();
+    const hadEn = enNode.textContent.trim().length > 0;
 
     const firstPair = pairType.create(
       { ...topNode.attrs, userEdited: true },
@@ -135,11 +170,13 @@ export function splitOrInsertBilingualPair(editor: Editor): boolean {
 
     const tr = state.tr.replaceWith(blockStart, blockEnd, [firstPair, secondPair]);
     tr.setMeta("allowHiddenEnMutation", true);
+    if (hadEn) tr.setMeta("splitWithEnNotice", true);
     // 光标落到新段的 zhParagraph 起点
     const newCursorPos = blockStart + firstPair.nodeSize + 2;
     const Resolved = state.selection.constructor as unknown as { near: (pos: unknown) => typeof state.selection };
     tr.setSelection(Resolved.near(tr.doc.resolve(Math.min(newCursorPos, tr.doc.content.size))));
     view.dispatch(tr.scrollIntoView());
+    if (hadEn) onSplitWithEn?.();
     return true;
   }
 
@@ -155,6 +192,41 @@ export function splitOrInsertBilingualPair(editor: Editor): boolean {
   tr.setSelection(Resolved.near(tr.doc.resolve(Math.min(newCursorPos, tr.doc.content.size))));
   view.dispatch(tr.scrollIntoView());
   return true;
+}
+
+/** 明确整对删除当前聚焦的双语段落或章节标题（支持主 History 一键撤销，避免跨隐藏段误删）。 */
+export function deleteCurrentBilingualBlock(editor: Editor): { deleted: boolean; hadEn: boolean; label: string } {
+  const { state, view } = editor;
+  if (state.doc.childCount <= 1) {
+    return { deleted: false, hadEn: false, label: "" };
+  }
+  const { $from } = state.selection;
+  if ($from.depth < 1) return { deleted: false, hadEn: false, label: "" };
+  const topIndex = $from.index(0);
+  const topNode = state.doc.child(topIndex);
+  if (topNode.type.name !== "bilingualPair" && topNode.type.name !== "bilingualHeading") {
+    return { deleted: false, hadEn: false, label: "" };
+  }
+  const hadEn = topNode.childCount >= 2 && topNode.child(1).textContent.trim().length > 0;
+  const blockStart = $from.before(1);
+  const blockEnd = blockStart + topNode.nodeSize;
+  const tr = closeHistory(state.tr).delete(blockStart, blockEnd).setMeta("allowHiddenEnMutation", true);
+  const targetPos = Math.min(Math.max(1, blockStart), tr.doc.content.size);
+  const Resolved = state.selection.constructor as unknown as { near: (pos: unknown) => typeof state.selection };
+  tr.setSelection(Resolved.near(tr.doc.resolve(targetPos)));
+  view.dispatch(tr.scrollIntoView());
+  return {
+    deleted: true,
+    hadEn,
+    label: topNode.type.name === "bilingualHeading" ? "章节标题" : "双语段落",
+  };
+}
+
+/** 关闭当前主编辑器撤销分组，使跨段或跨语言编辑在 Ctrl/Cmd+Z 时按独立分组回退。 */
+export function closeMainHistoryGroup(editor: Editor | null | undefined): void {
+  if (!editor || editor.isDestroyed) return;
+  const tr = closeHistory(editor.state.tr).setMeta("addToHistory", false);
+  editor.view.dispatch(tr);
 }
 
 /** 在当前块后插入一个新的双语章节小标题（H2）。 */
@@ -271,6 +343,10 @@ export const ProtectedTable = Node.create({
       headers: { default: [] },
       alignments: { default: [] },
       rows: { default: [] },
+      headersEn: { default: null },
+      rowsEn: { default: null },
+      enSourceHash: { default: null },
+      enNeedsReview: { default: false },
     };
   },
   parseHTML: () => [{ tag: "div[data-protected-table]" }],
@@ -292,6 +368,12 @@ export const OriginalImage = Node.create({
       captionEn: { default: "" },
       assetId: { default: null },
       missing: { default: true },
+      enPolicy: { default: "pending" },
+      enAssetId: { default: null },
+      enSteps: { default: "" },
+      sourceLanguage: { default: "unknown" },
+      sourceAssetId: { default: null },
+      sourceSha256: { default: "" },
     };
   },
   parseHTML: () => [{ tag: "div[data-original-image]" }],
@@ -319,15 +401,19 @@ export type EditorViewMode = "zh" | "bilingual";
 
 export interface BilingualViewPluginState {
   mode: EditorViewMode;
+  splitForceHideEn: boolean;
   expandedPairIds: Set<string>;
   isTranslating: boolean;
 }
 
 export interface BilingualViewExtensionOptions {
   initialMode?: EditorViewMode;
+  initialSplitForceHideEn?: boolean;
   isRemoteSync?: () => boolean;
   onTogglePairEn?: (pairId: string) => void;
+  onJumpToEnBlock?: (blockId: string, blockType: "bilingualPair" | "bilingualHeading") => void;
   onGuardBlocked?: (message: string) => void;
+  onSplitWithEn?: () => void;
 }
 
 export const bilingualViewPluginKey = new PluginKey<BilingualViewPluginState>("bilingualView");
@@ -340,6 +426,10 @@ function hasVisibleProseNoteAlert(attrs: Record<string, unknown>): boolean {
 
 /** 判断某顶层双语块（bilingualPair / bilingualHeading）的英文子节点当前是否处于隐藏态。 */
 export function isEnChildHidden(pluginState: BilingualViewPluginState, blockNode: PMNode): boolean {
+  // 分区稿（zh_then_en）上半区强制隐藏段内英文，覆盖翻译中、展开与文风告警例外
+  if (pluginState.splitForceHideEn) {
+    return blockNode.type.name === "bilingualPair" || blockNode.type.name === "bilingualHeading";
+  }
   if (pluginState.mode === "bilingual") return false;
   if (blockNode.type.name === "bilingualHeading") {
     if (pluginState.isTranslating && !blockNode.attrs.enReady) return false;
@@ -353,6 +443,10 @@ export function isEnChildHidden(pluginState: BilingualViewPluginState, blockNode
     return true;
   }
   return false;
+}
+
+function isHiddenEnGuardActive(pluginState: BilingualViewPluginState | undefined): boolean {
+  return Boolean(pluginState && (pluginState.splitForceHideEn || pluginState.mode === "zh"));
 }
 
 interface HiddenEnRange {
@@ -369,7 +463,7 @@ interface HiddenEnRange {
 
 function collectHiddenEnRanges(doc: PMNode, pluginState: BilingualViewPluginState): HiddenEnRange[] {
   const ranges: HiddenEnRange[] = [];
-  if (pluginState.mode !== "zh") return ranges;
+  if (!isHiddenEnGuardActive(pluginState)) return ranges;
   let offset = 0;
   for (let i = 0; i < doc.childCount; i++) {
     const node = doc.child(i);
@@ -543,7 +637,9 @@ function buildViewDecorations(
       const classes: string[] = [];
       if (isFocusedBlock) classes.push("is-pair-focused");
       if (isFocusedBlock && focusedChildName === "zhParagraph") classes.push("is-zh-focused");
-      if (pluginState.mode === "zh") {
+      if (pluginState.splitForceHideEn) {
+        classes.push("is-en-collapsed");
+      } else if (pluginState.mode === "zh") {
         classes.push(enHidden ? "is-en-collapsed" : "is-en-expanded");
         if (isForcedStatus) classes.push("is-en-forced");
       }
@@ -564,7 +660,47 @@ function buildViewDecorations(
         );
       }
 
-      if (pluginState.mode === "zh" && pairId) {
+      if (pluginState.splitForceHideEn && pairId) {
+        const hasEn = node.childCount >= 2 && node.child(1).textContent.trim().length > 0;
+        const label = hasEn ? "跳到下方英文版对应段落" : "跳到下方英文版补写本段译文";
+        const widgetKey = `en-jump:pair:${pairId}:${hasEn ? "1" : "0"}`;
+        decos.push(
+          Decoration.widget(
+            offset + 1,
+            () => {
+              const btn = document.createElement("button");
+              btn.type = "button";
+              btn.className = "tt-en-toggle tt-en-jump" + (hasEn ? "" : " is-empty");
+              btn.setAttribute("contenteditable", "false");
+              btn.setAttribute("aria-label", label);
+              btn.setAttribute("title", label);
+              btn.dataset.enJumpPair = pairId;
+              btn.textContent = hasEn ? "EN↓" : "待译↓";
+              btn.addEventListener("mousedown", (e) => {
+                e.preventDefault();
+                e.stopPropagation();
+              });
+              btn.addEventListener("click", (e) => {
+                e.preventDefault();
+                e.stopPropagation();
+                options.onJumpToEnBlock?.(pairId, "bilingualPair");
+              });
+              return btn;
+            },
+            {
+              side: -1,
+              key: widgetKey,
+              ignoreSelection: true,
+              stopEvent: (e) =>
+                e.type === "mousedown" ||
+                e.type === "mouseup" ||
+                e.type === "click" ||
+                e.type === "keydown" ||
+                e.type === "keyup",
+            },
+          ),
+        );
+      } else if (pluginState.mode === "zh" && pairId) {
         const hasEn = node.childCount >= 2 && node.child(1).textContent.trim().length > 0;
         const expanded = !enHidden;
         const label = expanded ? "收起本段译文" : hasEn ? "展开本段译文" : "展开本段译文（待补写）";
@@ -609,10 +745,13 @@ function buildViewDecorations(
         );
       }
     } else if (node.type.name === "bilingualHeading") {
+      const headingId = String(node.attrs.id || "");
       const enHidden = isEnChildHidden(pluginState, node);
       const classes: string[] = [];
       if (isFocusedBlock) classes.push("is-pair-focused");
-      if (pluginState.mode === "zh") {
+      if (pluginState.splitForceHideEn) {
+        classes.push("is-en-collapsed");
+      } else if (pluginState.mode === "zh") {
         classes.push(enHidden ? "is-en-collapsed" : "is-en-expanded");
       }
       if (classes.length) {
@@ -628,6 +767,47 @@ function buildViewDecorations(
             contenteditable: "false",
             "aria-hidden": "true",
           }),
+        );
+      }
+      if (pluginState.splitForceHideEn && headingId) {
+        const hasEn = node.childCount >= 2 && node.child(1).textContent.trim().length > 0;
+        const label = hasEn ? "跳到下方英文版对应章节标题" : "跳到下方英文版补写章节标题";
+        const widgetKey = `en-jump:heading:${headingId}:${hasEn ? "1" : "0"}`;
+        decos.push(
+          Decoration.widget(
+            offset + 1,
+            () => {
+              const btn = document.createElement("button");
+              btn.type = "button";
+              btn.className = "tt-en-toggle tt-en-jump" + (hasEn ? "" : " is-empty");
+              btn.setAttribute("contenteditable", "false");
+              btn.setAttribute("aria-label", label);
+              btn.setAttribute("title", label);
+              btn.dataset.enJumpHeading = headingId;
+              btn.textContent = hasEn ? "EN↓" : "待译↓";
+              btn.addEventListener("mousedown", (e) => {
+                e.preventDefault();
+                e.stopPropagation();
+              });
+              btn.addEventListener("click", (e) => {
+                e.preventDefault();
+                e.stopPropagation();
+                options.onJumpToEnBlock?.(headingId, "bilingualHeading");
+              });
+              return btn;
+            },
+            {
+              side: -1,
+              key: widgetKey,
+              ignoreSelection: true,
+              stopEvent: (e) =>
+                e.type === "mousedown" ||
+                e.type === "mouseup" ||
+                e.type === "click" ||
+                e.type === "keydown" ||
+                e.type === "keyup",
+            },
+          ),
         );
       }
     }
@@ -649,6 +829,7 @@ export function updateBilingualViewState(
   if (!prev) return;
   const next: BilingualViewPluginState = {
     mode: patch.mode ?? prev.mode,
+    splitForceHideEn: patch.splitForceHideEn ?? prev.splitForceHideEn,
     expandedPairIds: patch.expandedPairIds ?? prev.expandedPairIds,
     isTranslating: patch.isTranslating ?? prev.isTranslating,
   };
@@ -675,7 +856,7 @@ export function updateBilingualViewState(
         }
         offset += node.nodeSize;
       }
-    } else if (options?.ensureVisibleSelection && next.mode === "zh") {
+    } else if (options?.ensureVisibleSelection && isHiddenEnGuardActive(next)) {
       const ranges = collectHiddenEnRanges(state.doc, next);
       const hit = ranges.find((r) => state.selection.from >= r.enStart && state.selection.from <= r.enEnd);
       if (hit) {
@@ -705,6 +886,7 @@ export function createBilingualViewExtension(options: BilingualViewExtensionOpti
           state: {
             init: () => ({
               mode: options.initialMode ?? "zh",
+              splitForceHideEn: Boolean(options.initialSplitForceHideEn),
               expandedPairIds: new Set<string>(),
               isTranslating: false,
             }),
@@ -713,6 +895,7 @@ export function createBilingualViewExtension(options: BilingualViewExtensionOpti
               if (nextMeta) {
                 return {
                   mode: nextMeta.mode,
+                  splitForceHideEn: nextMeta.splitForceHideEn,
                   expandedPairIds: new Set(nextMeta.expandedPairIds),
                   isTranslating: nextMeta.isTranslating,
                 };
@@ -727,7 +910,7 @@ export function createBilingualViewExtension(options: BilingualViewExtensionOpti
             if (tr.getMeta("history$") != null) return true;
 
             const pluginState = bilingualViewPluginKey.getState(state);
-            if (!pluginState || pluginState.mode !== "zh") return true;
+            if (!pluginState || !isHiddenEnGuardActive(pluginState)) return true;
 
             for (let i = 0; i < tr.steps.length; i++) {
               const step = tr.steps[i];
@@ -735,7 +918,11 @@ export function createBilingualViewExtension(options: BilingualViewExtensionOpti
                 const docBeforeStep = tr.docs[i] || state.doc;
                 const hiddenRanges = collectHiddenEnRanges(docBeforeStep, pluginState);
                 if (hiddenRanges.length && rangeTouchesHiddenEn(step.from, step.to, hiddenRanges)) {
-                  notifyBlocked("中文模式下已拦截跨隐藏译文的修改，请先切换到「双语」模式核对后再改。");
+                  notifyBlocked(
+                    pluginState.splitForceHideEn
+                      ? "已拦截跨隐藏英文段的误改；请逐段编辑，或使用工具栏「删整对」删除含译文段落。"
+                      : "中文模式下已拦截跨隐藏译文的修改，请先切换到「双语」模式核对后再改。",
+                  );
                   return false;
                 }
               }
@@ -744,7 +931,7 @@ export function createBilingualViewExtension(options: BilingualViewExtensionOpti
           },
           appendTransaction(transactions, oldState, newState) {
             const pluginState = bilingualViewPluginKey.getState(newState);
-            if (!pluginState || pluginState.mode !== "zh") return null;
+            if (!pluginState || !isHiddenEnGuardActive(pluginState)) return null;
             if (!newState.selection.empty) return null;
             const selChanged = transactions.some((t) => t.selectionSet || t.docChanged || Boolean(t.getMeta(bilingualViewPluginKey)));
             if (!selChanged) return null;
@@ -779,13 +966,13 @@ export function createBilingualViewExtension(options: BilingualViewExtensionOpti
             },
             transformCopied(slice, view) {
               const pluginState = bilingualViewPluginKey.getState(view.state);
-              if (!pluginState || pluginState.mode !== "zh") return slice;
+              if (!pluginState || !isHiddenEnGuardActive(pluginState)) return slice;
               const cleaned = stripHiddenEnFromFragment(slice.content, pluginState);
               return cleaned === slice.content ? slice : new Slice(cleaned, slice.openStart, slice.openEnd);
             },
             clipboardTextSerializer(slice, view) {
               const pluginState = bilingualViewPluginKey.getState(view.state);
-              if (!pluginState || pluginState.mode !== "zh") {
+              if (!pluginState || !isHiddenEnGuardActive(pluginState)) {
                 return slice.content.textBetween(0, slice.content.size, "\n\n");
               }
               return serializeVisibleSliceToText(slice, pluginState);
@@ -794,7 +981,7 @@ export function createBilingualViewExtension(options: BilingualViewExtensionOpti
               if (view.composing) return false;
               const { state } = view;
               const pluginState = bilingualViewPluginKey.getState(state);
-              if (!pluginState || pluginState.mode !== "zh") return false;
+              if (!pluginState || !isHiddenEnGuardActive(pluginState)) return false;
 
               const { selection, doc } = state;
               const hiddenRanges = collectHiddenEnRanges(doc, pluginState);
@@ -803,7 +990,11 @@ export function createBilingualViewExtension(options: BilingualViewExtensionOpti
               if (!selection.empty && (event.key === "Backspace" || event.key === "Delete")) {
                 if (rangeTouchesHiddenEn(selection.from, selection.to, hiddenRanges)) {
                   event.preventDefault();
-                  notifyBlocked("当前选区跨越了隐藏译文，已拦截删除；请切换到「双语」模式核对。");
+                  notifyBlocked(
+                    pluginState.splitForceHideEn
+                      ? "当前选区跨越了下方英文译文，已拦截误删；如需删除请点击「删整对」。"
+                      : "当前选区跨越了隐藏译文，已拦截删除；请切换到「双语」模式核对。",
+                  );
                   return true;
                 }
               }
@@ -847,7 +1038,11 @@ export function createBilingualViewExtension(options: BilingualViewExtensionOpti
 
                   if (prevHasHiddenEn || isEnChildHidden(pluginState, curBlock)) {
                     event.preventDefault();
-                    notifyBlocked("中文模式下为保护隐藏译文已拦截段首合并；如需合并段落请切换到「双语」模式。");
+                    notifyBlocked(
+                      pluginState.splitForceHideEn
+                        ? "为保护下方英文译文已拦截段首合并；删除含译文段落请点击「删整对」。"
+                        : "中文模式下为保护隐藏译文已拦截段首合并；如需合并段落请切换到「双语」模式。",
+                    );
                     return true;
                   }
                 }
@@ -865,7 +1060,11 @@ export function createBilingualViewExtension(options: BilingualViewExtensionOpti
                   const curBlock = doc.child(topIndex);
                   if (isEnChildHidden(pluginState, curBlock)) {
                     event.preventDefault();
-                    notifyBlocked("中文模式下为保护隐藏译文已拦截段尾跨段删除；请切换到「双语」模式操作。");
+                    notifyBlocked(
+                      pluginState.splitForceHideEn
+                        ? "为保护下方英文译文已拦截段尾跨段删除；删除含译文段落请点击「删整对」。"
+                        : "中文模式下为保护隐藏译文已拦截段尾跨段删除；请切换到「双语」模式操作。",
+                    );
                     return true;
                   }
                 }
@@ -949,13 +1148,17 @@ export function createBilingualViewExtension(options: BilingualViewExtensionOpti
             handleDOMEvents: {
               cut(view, event) {
                 const pluginState = bilingualViewPluginKey.getState(view.state);
-                if (!pluginState || pluginState.mode !== "zh") return false;
+                if (!pluginState || !isHiddenEnGuardActive(pluginState)) return false;
                 const { selection, doc } = view.state;
                 if (selection.empty) return false;
                 const hiddenRanges = collectHiddenEnRanges(doc, pluginState);
                 if (rangeTouchesHiddenEn(selection.from, selection.to, hiddenRanges)) {
                   event.preventDefault();
-                  notifyBlocked("当前选区跨越了隐藏译文，已拦截剪切以防丢失译文；请切换到「双语」模式操作。");
+                  notifyBlocked(
+                    pluginState.splitForceHideEn
+                      ? "当前选区跨越了下方英文译文，已拦截剪切以防丢失译文。"
+                      : "当前选区跨越了隐藏译文，已拦截剪切以防丢失译文；请切换到「双语」模式操作。",
+                  );
                   return true;
                 }
                 return false;
@@ -963,13 +1166,17 @@ export function createBilingualViewExtension(options: BilingualViewExtensionOpti
             },
             handlePaste(view, event) {
               const pluginState = bilingualViewPluginKey.getState(view.state);
-              if (!pluginState || pluginState.mode !== "zh") return false;
+              if (!pluginState || !isHiddenEnGuardActive(pluginState)) return false;
               const { selection, doc } = view.state;
               if (selection.empty) return false;
               const hiddenRanges = collectHiddenEnRanges(doc, pluginState);
               if (rangeTouchesHiddenEn(selection.from, selection.to, hiddenRanges)) {
                 event.preventDefault();
-                notifyBlocked("当前选区跨越了隐藏译文，已拦截粘贴替换；请切换到「双语」模式核对。");
+                notifyBlocked(
+                  pluginState.splitForceHideEn
+                    ? "当前选区跨越了下方英文译文，已拦截粘贴替换。"
+                    : "当前选区跨越了隐藏译文，已拦截粘贴替换；请切换到「双语」模式核对。",
+                );
                 return true;
               }
               return false;
@@ -992,8 +1199,8 @@ export function buildWorkbenchExtensions(viewOptions?: BilingualViewExtensionOpt
     Highlight,
     Underline,
     SafeLink,
-    BulletList,
-    OrderedList,
+    BilingualBulletList,
+    BilingualOrderedList,
     ListItem,
     HardBreak,
     HorizontalRule,

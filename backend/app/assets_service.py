@@ -56,6 +56,8 @@ def store_validated_image(
     article_id: str,
     raw_bytes: bytes,
     card_id: str | None = None,
+    image_language: str = "bilingual",
+    shared_plan_version: int = 1,
     plan_version: int = 1,
     kind: str = "card_image",
     is_cover: bool = False,
@@ -105,15 +107,17 @@ def store_validated_image(
     conn.execute(
         """
         INSERT INTO assets (
-            id, article_id, card_id, plan_version, kind, mime_type,
+            id, article_id, card_id, image_language, shared_plan_version, plan_version, kind, mime_type,
             width, height, orig_size, compressed_size, sha256,
             orig_rel_path, compressed_rel_path, created_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """,
         (
             asset_id,
             article_id,
             card_id,
+            image_language,
+            shared_plan_version,
             plan_version,
             kind,
             orig_mime,
@@ -132,6 +136,8 @@ def store_validated_image(
         "id": asset_id,
         "articleId": article_id,
         "cardId": card_id,
+        "imageLanguage": image_language,
+        "sharedPlanVersion": shared_plan_version,
         "planVersion": plan_version,
         "kind": kind,
         "mimeType": orig_mime,

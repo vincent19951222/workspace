@@ -28,6 +28,9 @@ AUTO_STAGE_REASONING_EFFORT: dict[str, str] = {
     "prose_fix": "none",
     "card_prompt": "none",
     "card_revise": "none",
+    "card_prompt_split": "none",
+    "card_revise_split": "none",
+    "translate_blocks": "none",
     "health_probe": "none",
 }
 
@@ -575,7 +578,7 @@ class OpenAIResponsesClient:
         size: str = "1024x1536",
         quality: str | None = None,
         input_fidelity: str | None = None,
-        max_retries: int = 1,
+        max_retries: int = 2,
     ) -> dict[str, Any]:
         """使用独立生图配置调用 Responses API 内置 image_generation 工具生成图片（与文本模型解耦）。"""
         if not self.is_image_configured:
@@ -655,7 +658,11 @@ class OpenAIResponsesClient:
                 except AIError as exc:
                     if exc.code in {"AI_RATE_LIMIT", "AI_UPSTREAM_5XX"} and transient_retries < max_retries:
                         transient_retries += 1
-                        self._sleep(min(2.0 * transient_retries, 4.0))
+                        if exc.code == "AI_RATE_LIMIT":
+                            # 429 限流采用指数退避：4s / 8s
+                            self._sleep(4.0 * (2 ** (transient_retries - 1)))
+                        else:
+                            self._sleep(min(2.0 * transient_retries, 4.0))
                         continue
                     if exc.code == "AI_BAD_REQUEST":
                         last_err = exc

@@ -179,7 +179,7 @@ def test_comic_custom_size_fallback_and_failure_manual_preservation(
         return _image_response_ok(webp_b64)
 
     client, _ = _make_app(tmp_path, monkeypatch, handler)
-    art = client.post("/api/articles", json={"text": "# 四格测试\n\n第一段用于转四格漫画。"}).json()
+    art = client.post("/api/articles", json={"text": "# 四格测试\n\n第一段用于转四格漫画。", "readingLayout": "paired"}).json()
     pair_id = next(
         n["attrs"]["pairId"] for n in art["document"]["content"] if n.get("type") == "bilingualPair"
     )
@@ -229,7 +229,7 @@ def test_cover_235_crop_ip_fallback_preview_live_and_regenerate_replace(
         return _image_response_ok(cover_b64 if size == "1536x1024" else body_b64)
 
     client, _ = _make_app(tmp_path, monkeypatch, handler)
-    art = client.post("/api/articles", json={"text": "# 封面与重画测试\n\n第一段用于测试正文图实时预览与重画。"}).json()
+    art = client.post("/api/articles", json={"text": "# 封面与重画测试\n\n第一段用于测试正文图实时预览与重画。", "readingLayout": "paired"}).json()
     aid = art["id"]
     cover = next(c for c in art["cards"] if c["isCover"])
 

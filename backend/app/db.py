@@ -23,6 +23,7 @@ CREATE TABLE IF NOT EXISTS articles (
     digest TEXT NOT NULL DEFAULT '',
     document_json TEXT NOT NULL,
     cover_card_id TEXT,
+    reading_layout TEXT NOT NULL DEFAULT 'paired',
     status TEXT NOT NULL DEFAULT 'editing',
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
@@ -52,6 +53,8 @@ CREATE TABLE IF NOT EXISTS recovery_snapshots (
     document_json TEXT NOT NULL,
     groups_json TEXT NOT NULL,
     cards_json TEXT NOT NULL,
+    reading_layout TEXT NOT NULL DEFAULT 'paired',
+    card_variants_json TEXT NOT NULL DEFAULT '[]',
     created_at TEXT NOT NULL
 );
 
@@ -86,12 +89,14 @@ CREATE TABLE IF NOT EXISTS cards (
     caption_zh TEXT NOT NULL DEFAULT '',
     caption_en TEXT NOT NULL DEFAULT '',
     copy_json TEXT NOT NULL DEFAULT '[]',
+    fact_manifest_json TEXT NOT NULL DEFAULT '{}',
     ref_ids_json TEXT NOT NULL DEFAULT '[]',
     ratio TEXT NOT NULL DEFAULT '2:3',
     prompt TEXT NOT NULL DEFAULT '',
     asset_id TEXT,
     state TEXT NOT NULL DEFAULT 'pending',
     source_revision INTEGER NOT NULL DEFAULT 1,
+    shared_plan_version INTEGER NOT NULL DEFAULT 1,
     plan_version INTEGER NOT NULL DEFAULT 1,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
@@ -99,10 +104,30 @@ CREATE TABLE IF NOT EXISTS cards (
 
 CREATE INDEX IF NOT EXISTS idx_cards_article ON cards(article_id, card_number);
 
+CREATE TABLE IF NOT EXISTS card_variants (
+    card_id TEXT NOT NULL REFERENCES cards(id) ON DELETE CASCADE,
+    image_language TEXT NOT NULL CHECK (image_language IN ('zh', 'en')),
+    article_id TEXT NOT NULL REFERENCES articles(id) ON DELETE CASCADE,
+    shared_plan_version INTEGER NOT NULL DEFAULT 1,
+    plan_version INTEGER NOT NULL DEFAULT 1,
+    copy_json TEXT NOT NULL DEFAULT '[]',
+    prompt TEXT NOT NULL DEFAULT '',
+    ratio TEXT NOT NULL DEFAULT '2:3',
+    asset_id TEXT,
+    state TEXT NOT NULL DEFAULT 'pending',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (card_id, image_language)
+);
+
+CREATE INDEX IF NOT EXISTS idx_card_variants_article ON card_variants(article_id);
+
 CREATE TABLE IF NOT EXISTS assets (
     id TEXT PRIMARY KEY,
     article_id TEXT NOT NULL REFERENCES articles(id) ON DELETE CASCADE,
     card_id TEXT,
+    image_language TEXT NOT NULL DEFAULT 'bilingual',
+    shared_plan_version INTEGER NOT NULL DEFAULT 1,
     plan_version INTEGER NOT NULL DEFAULT 1,
     kind TEXT NOT NULL DEFAULT 'card_image',
     mime_type TEXT NOT NULL,
@@ -173,6 +198,8 @@ CREATE TABLE IF NOT EXISTS image_generations (
     id TEXT PRIMARY KEY,
     article_id TEXT NOT NULL REFERENCES articles(id) ON DELETE CASCADE,
     card_id TEXT NOT NULL REFERENCES cards(id) ON DELETE CASCADE,
+    image_language TEXT NOT NULL DEFAULT 'bilingual',
+    shared_plan_version INTEGER NOT NULL DEFAULT 1,
     plan_version INTEGER NOT NULL DEFAULT 1,
     status TEXT NOT NULL DEFAULT 'queued',
     model TEXT NOT NULL DEFAULT '',
@@ -192,6 +219,20 @@ CREATE INDEX IF NOT EXISTS idx_image_gen_card_created
 
 CREATE INDEX IF NOT EXISTS idx_image_gen_article_created
     ON image_generations(article_id, created_at DESC);
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_image_gen_active_card_lang
+    ON image_generations(card_id, image_language)
+    WHERE status IN ('queued', 'running');
+
+CREATE TABLE IF NOT EXISTS image_gen_batches (
+    article_id TEXT NOT NULL REFERENCES articles(id) ON DELETE CASCADE,
+    operation_id TEXT NOT NULL,
+    request_digest TEXT NOT NULL,
+    status_code INTEGER NOT NULL,
+    response_json TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (article_id, operation_id)
+);
 
 CREATE TABLE IF NOT EXISTS app_settings (
     key TEXT PRIMARY KEY,
@@ -222,9 +263,36 @@ class Database:
         conn = self.connect()
         try:
             conn.executescript(SCHEMA_SQL)
+            article_cols = {str(r["name"]) for r in conn.execute("PRAGMA table_info(articles)").fetchall()}
+            if "reading_layout" not in article_cols:
+                conn.execute("ALTER TABLE articles ADD COLUMN reading_layout TEXT NOT NULL DEFAULT 'paired'")
+
+            snap_cols = {str(r["name"]) for r in conn.execute("PRAGMA table_info(recovery_snapshots)").fetchall()}
+            if "reading_layout" not in snap_cols:
+                conn.execute("ALTER TABLE recovery_snapshots ADD COLUMN reading_layout TEXT NOT NULL DEFAULT 'paired'")
+            if "card_variants_json" not in snap_cols:
+                conn.execute("ALTER TABLE recovery_snapshots ADD COLUMN card_variants_json TEXT NOT NULL DEFAULT '[]'")
+
             card_cols = {str(r["name"]) for r in conn.execute("PRAGMA table_info(cards)").fetchall()}
             if "visual_mode" not in card_cols:
                 conn.execute("ALTER TABLE cards ADD COLUMN visual_mode TEXT")
+            if "fact_manifest_json" not in card_cols:
+                conn.execute("ALTER TABLE cards ADD COLUMN fact_manifest_json TEXT NOT NULL DEFAULT '{}'")
+            if "shared_plan_version" not in card_cols:
+                conn.execute("ALTER TABLE cards ADD COLUMN shared_plan_version INTEGER NOT NULL DEFAULT 1")
+
+            asset_cols = {str(r["name"]) for r in conn.execute("PRAGMA table_info(assets)").fetchall()}
+            if "image_language" not in asset_cols:
+                conn.execute("ALTER TABLE assets ADD COLUMN image_language TEXT NOT NULL DEFAULT 'bilingual'")
+            if "shared_plan_version" not in asset_cols:
+                conn.execute("ALTER TABLE assets ADD COLUMN shared_plan_version INTEGER NOT NULL DEFAULT 1")
+
+            gen_cols = {str(r["name"]) for r in conn.execute("PRAGMA table_info(image_generations)").fetchall()}
+            if "image_language" not in gen_cols:
+                conn.execute("ALTER TABLE image_generations ADD COLUMN image_language TEXT NOT NULL DEFAULT 'bilingual'")
+            if "shared_plan_version" not in gen_cols:
+                conn.execute("ALTER TABLE image_generations ADD COLUMN shared_plan_version INTEGER NOT NULL DEFAULT 1")
+
             conn.commit()
         finally:
             conn.close()

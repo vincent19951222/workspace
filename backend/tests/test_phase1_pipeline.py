@@ -110,7 +110,7 @@ PID|1||P10086||张伟||19880512|M
 
 ![缺失的本地截图 // Missing local screenshot](./images/missing-shot.png)
 """
-    res = client.post("/api/articles", json={"text": sample_md, "filename": "triage.md"})
+    res = client.post("/api/articles", json={"text": sample_md, "filename": "triage.md", "readingLayout": "paired"})
     assert res.status_code == 201, res.text
     art = res.json()
     assert art["title"] == "SQL 与 HL7 联调核对"
@@ -165,6 +165,21 @@ def test_docx_import_with_table_and_embedded_image(client: TestClient) -> None:
     assert res.status_code == 201, res.text
     art = res.json()
     assert art["title"] == "医院端口排查记录"
+    assert art["readingLayout"] == "zh_then_en"
+    # 同时校验纯文本与 Markdown 省略 readingLayout 时默认新建 zh_then_en，非法值返回 422
+    txt_art = client.post("/api/articles", json={"text": "# 纯文本新稿\n\n正文内容。", "sourceType": "text"}).json()
+    md_art = client.post("/api/articles", json={"text": "# Markdown 新稿\n\n正文内容。", "sourceType": "md"}).json()
+    assert txt_art["readingLayout"] == "zh_then_en"
+    assert md_art["readingLayout"] == "zh_then_en"
+    assert client.post("/api/articles", json={"text": "# 非法版式\n\n正文。", "readingLayout": "invalid"}).status_code == 422
+    assert (
+        client.post(
+            "/api/articles/import",
+            data={"readingLayout": "invalid"},
+            files={"file": ("bad.md", b"# Test\n\nBody", "text/markdown")},
+        ).status_code
+        == 422
+    )
     node_types = [n["type"] for n in art["document"]["content"]]
     assert "bilingualHeading" in node_types
     assert "bilingualPair" in node_types
@@ -194,7 +209,7 @@ SELECT 1;
 
 Third paragraph summary.
 """
-    art = client.post("/api/articles", json={"text": md}).json()
+    art = client.post("/api/articles", json={"text": md, "readingLayout": "paired"}).json()
     aid = art["id"]
     pairs = [n["attrs"]["pairId"] for n in art["document"]["content"] if n["type"] == "bilingualPair"]
     assert len(pairs) == 3
@@ -405,7 +420,7 @@ def test_hl7_sample_dropped_pairing_and_nested_inline_code(client: TestClient) -
 
 def test_heading_badge_preserves_author_numbers(client: TestClient) -> None:
     text = "# 接口联调\n\n## 01 设备接入\n\n正文。\n\n## 现场核对\n\n正文。\n\n## 查看结果\n\n### 明细"
-    aid = client.post("/api/articles", json={"text": text}).json()["id"]
+    aid = client.post("/api/articles", json={"text": text, "readingLayout": "paired"}).json()["id"]
     html = client.get(f"/api/articles/{aid}/preview").json()["html"]
     assert html.count("/api/assets/layout/robot-heading") == 3
     assert html.count("01 设备接入") == 1
@@ -434,7 +449,7 @@ def test_layout_ip_notes_roundtrip_and_shared_images(client: TestClient) -> None
 
 > 普通引文。
 """
-    art = client.post("/api/articles", json={"text": text}).json()
+    art = client.post("/api/articles", json={"text": text, "readingLayout": "paired"}).json()
     aid = art["id"]
     html = client.get(f"/api/articles/{aid}/preview").json()["html"]
     assert html.count("老师傅手记") == html.count("小机器人问") == 1

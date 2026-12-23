@@ -518,7 +518,7 @@ def test_e2e_zero_card_retry_landscape_retry_split_and_diagnostics(
         "中央监护按床位直接接收实时波形和数值，而护理记录单按患者编号和采集时间点查询入库记录，两者看的根本不是同一张表。\n\n"
         "把换机后的新旧设备编号重新对应上，下一个时间点就恢复了。\n"
     )
-    art = client.post("/api/articles", json={"text": md}).json()
+    art = client.post("/api/articles", json={"text": md, "readingLayout": "paired"}).json()
     aid = art["id"]
 
     job = app.state.job_runner.start_auto_layout(aid, run_async=False)
@@ -822,7 +822,7 @@ def test_t06_three_ratios_modes_revise_guards_and_snapshot_roundtrip(
         "排查时依次核对床位绑定、设备序列号和采集时间点。\n\n"
         "结尾保留段，方便读者复盘。\n"
     )
-    art = client.post("/api/articles", json={"text": md}).json()
+    art = client.post("/api/articles", json={"text": md, "readingLayout": "paired"}).json()
     aid = art["id"]
     job = app.state.job_runner.start_auto_layout(aid, run_async=False)
     assert job["status"] == "completed", job
@@ -963,7 +963,7 @@ def test_t02_author_draft_preservation_and_protected_blocks(
         "```\n\n"
         "「早上换过监护仪」，这句话才是排查突破口。\n"
     )
-    art = client.post("/api/articles", json={"text": md}).json()
+    art = client.post("/api/articles", json={"text": md, "readingLayout": "paired"}).json()
     aid = art["id"]
     job = app.state.job_runner.start_auto_layout(aid, run_async=False)
     assert job["status"] == "completed", job

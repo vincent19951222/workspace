@@ -83,7 +83,7 @@ First paragraph explains three delimiters.
 
 Second paragraph summarizes triage steps.
 """
-    art = client.post("/api/articles", json={"text": md}).json()
+    art = client.post("/api/articles", json={"text": md, "readingLayout": "paired"}).json()
     aid = art["id"]
     pairs = [n["attrs"]["pairId"] for n in art["document"]["content"] if n["type"] == "bilingualPair"]
 
@@ -282,7 +282,7 @@ def test_layout_images_in_mock_wechat_draft(
     article = client.post("/api/articles", json={"text": (
         "# 联调手记\n\n开场。\n\n现场核对。\n\n> [!ROBOT]\n>\n> 哪一步？\n>\n> Which step?\n\n---\n\n"
         "> [!MASTER]\n>\n> 核对回执。\n>\n> Check the receipt."
-    )}).json()
+    ), "readingLayout": "paired"}).json()
     from app.jobs.pipeline import _apply_structure
 
     doc = article["document"]

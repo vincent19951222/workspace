@@ -805,6 +805,8 @@ def parse_markdown_text(raw_text: str, *, title_override: str | None = None) -> 
                         "captionEn": cap_en,
                         "assetId": None,
                         "missing": True,
+                        "enPolicy": "pending",
+                        "sourceLanguage": "unknown",
                     },
                 }
             )
@@ -894,9 +896,10 @@ def parse_markdown_text(raw_text: str, *, title_override: str | None = None) -> 
                     }
                 )
                 i += 1
-            list_node: dict[str, Any] = {"type": list_type, "content": items}
+            list_attrs: dict[str, Any] = {"id": _nid("list")}
             if is_ordered:
-                list_node["attrs"] = {"start": start_num}
+                list_attrs["start"] = start_num
+            list_node: dict[str, Any] = {"type": list_type, "attrs": list_attrs, "content": items}
             blocks.append(list_node)
             continue
 
@@ -1072,6 +1075,8 @@ def parse_docx_bytes(
                                 "captionEn": "",
                                 "assetId": None,
                                 "missing": False,
+                                "enPolicy": "pending",
+                                "sourceLanguage": "unknown",
                             },
                         }
                     )

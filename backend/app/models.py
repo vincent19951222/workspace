@@ -3,12 +3,17 @@
 from __future__ import annotations
 
 from typing import Any, Literal
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 
 CardType = Literal["cover", "info", "comic", "compare", "flow", "checklist", "scene"]
 VisualMode = Literal["inline", "standalone"]
 CardState = Literal["pending", "adopted", "stale", "failed"]
+ReadingLayout = Literal["paired", "zh_then_en"]
+ImageLanguage = Literal["bilingual", "zh", "en"]
+SplitImageLanguage = Literal["zh", "en"]
+OriginalImageEnPolicy = Literal["pending", "en_screenshot", "neutral_reuse", "en_steps"]
+OriginalImageSourceLanguage = Literal["unknown", "neutral", "zh_ui"]
 
 
 class AuthLoginRequest(BaseModel):
@@ -21,6 +26,7 @@ class ArticleCreateTextRequest(BaseModel):
     author: str | None = None
     filename: str = ""
     sourceType: Literal["text", "md"] = "md"
+    readingLayout: ReadingLayout | None = None
 
 
 class ArticleUpdateRequest(BaseModel):
@@ -29,6 +35,7 @@ class ArticleUpdateRequest(BaseModel):
     titleEn: str | None = None
     author: str | None = None
     digest: str | None = None
+    readingLayout: ReadingLayout | None = None
     document: dict[str, Any] | None = None
     snapshotReason: str | None = None
     forceSnapshot: bool = False
@@ -50,6 +57,7 @@ class GroupRestoreRequest(BaseModel):
 
 class CardUpdateRequest(BaseModel):
     revision: int = Field(ge=1)
+    imageLanguage: ImageLanguage | None = None
     cardType: CardType | None = None
     visualMode: VisualMode | None = None
     name: str | None = None
@@ -65,11 +73,53 @@ class CardUpdateRequest(BaseModel):
 
 
 class CardSuggestRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     feedback: str = Field(min_length=1, max_length=2000)
+    imageLanguage: SplitImageLanguage | None = None
+    sharedPlanVersion: int | None = Field(default=None, ge=1)
+    planVersion: int | None = Field(default=None, ge=1)
+
+
+class PrepareSplitPromptsRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    revision: int = Field(ge=1)
+    cardIds: list[str] = Field(min_length=1)
+
+
+class SplitBatchGenerateImagesRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    revision: int = Field(ge=1)
+    operationId: str = Field(min_length=4, max_length=128)
+    imageLanguage: SplitImageLanguage
+    cardIds: list[str] = Field(min_length=1)
+
+
+class TranslateBlocksRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    revision: int = Field(ge=1)
+    blockIds: list[str] = Field(min_length=1)
 
 
 class CardGenerateImageRequest(BaseModel):
     prompt: str | None = Field(default=None, max_length=20000)
+    imageLanguage: ImageLanguage | None = None
+
+
+class ArticleBatchGenerateImagesRequest(BaseModel):
+    imageLanguage: ImageLanguage | None = None
+
+
+class OriginalImageEnPolicyRequest(BaseModel):
+    revision: int = Field(ge=1)
+    enPolicy: OriginalImageEnPolicy
+    enSteps: str = Field(default="", max_length=10000)
+    captionEn: str | None = Field(default=None, max_length=500)
+    sourceLanguage: OriginalImageSourceLanguage | None = None
+    confirmNeutral: bool | None = None
 
 
 class RestoreRequest(BaseModel):

@@ -145,6 +145,17 @@ const composedPreviewSections = computed<PreviewSection[]>(() => {
     ];
   }
 
+  if (cur.key === "card_prompt_split" || cur.key === "card_revise_split") {
+    return [
+      {
+        label: `1. ${cur.stageBadge} · ${cur.title}（独立模板 · 编辑中，不拼 system 与双语图型规则）`,
+        sourceKey: cur.key,
+        isLiveDraft: true,
+        text: getText(cur.key),
+      },
+    ];
+  }
+
   const sections: PreviewSection[] = [
     { label: "1. 通用系统指令（system）", sourceKey: "system", isLiveDraft: false, text: getText("system") },
     {

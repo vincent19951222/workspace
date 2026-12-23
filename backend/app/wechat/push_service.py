@@ -22,7 +22,7 @@ from fastapi import HTTPException, status
 
 from ..ai_config_service import collect_runtime_secrets
 from ..article_service import evaluate_preflight, load_article_bundle, save_recovery_snapshot
-from ..config import MEDIA_ROOT, PUBLISH_VENDOR_ROOT, Settings
+from ..config import MAX_PUBLISH_HTML_BYTES, MEDIA_ROOT, PUBLISH_VENDOR_ROOT, Settings
 from ..db import Database, utc_now
 from ..renderer import LAYOUT_IMAGES, render_serialized_hit_style
 from ..serializer import SerializationError, serialize_article
@@ -36,7 +36,7 @@ from wechat_api import WeChatAPI, WeChatError, WeChatResponseUnknown  # noqa: E4
 
 BODY_IMAGE_LIMIT = 1_000_000
 COVER_IMAGE_LIMIT = 2_000_000
-MAX_HTML_BYTES = 1_000_000
+MAX_HTML_BYTES = MAX_PUBLISH_HTML_BYTES
 
 
 def _push_row_to_dict(row: sqlite3.Row) -> dict[str, Any]:
@@ -334,6 +334,7 @@ class WeChatPushService:
                 article=art,
                 groups=bundle["groups"],
                 cards=bundle["cards"],
+                card_variants=bundle.get("card_variants"),
                 assets=bundle["assets"],
                 assets_dir=self.settings.assets_dir,
                 mode="publish",

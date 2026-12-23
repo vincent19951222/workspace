@@ -2,7 +2,14 @@
 import { computed, onMounted, ref, watch } from "vue";
 import { api, ApiError } from "@/api/client";
 import { useUiStore } from "@/stores/ui";
-import type { ArticleDetail, CardItem, PreflightIssue, PreflightResponse, PushRecord } from "@/types/workbench";
+import type {
+  ArticleDetail,
+  CardItem,
+  ImageLanguage,
+  PreflightIssue,
+  PreflightResponse,
+  PushRecord,
+} from "@/types/workbench";
 
 const props = defineProps<{
   article: ArticleDetail;
@@ -11,9 +18,10 @@ const props = defineProps<{
 const emit = defineEmits<{
   close: [];
   updated: [article: ArticleDetail];
-  openDraw: [card: CardItem];
-  locateCard: [cardId: string];
-  focusEditor: [target: "title" | "body"];
+  openDraw: [card: CardItem, imageLanguage?: ImageLanguage];
+  locateCard: [cardId: string, imageLanguage?: ImageLanguage];
+  locateNode: [nodeId: string, issueKind?: string];
+  focusEditor: [target: "title" | "titleEn" | "body", nodeId?: string];
 }>();
 
 const ui = useUiStore();
@@ -125,8 +133,17 @@ function issueCardCode(issue: PreflightIssue): string {
   if (issue.kind === "cover") return "封面";
   if (issue.kind === "card") {
     const num = Number(issue.cardNumber || 0);
-    return num > 0 ? `图 ${String(num).padStart(2, "0")}` : "配图";
+    const base = num > 0 ? `图 ${String(num).padStart(2, "0")}` : "配图";
+    if (issue.imageLanguage === "zh") return `${base} · 中文`;
+    if (issue.imageLanguage === "en") return `${base} · 英文`;
+    return base;
   }
+  if (issue.kind === "original_image_en") return "原图 · 英文";
+  if (issue.kind === "original_image_caption_en") return "原图 · 英文图注";
+  if (issue.kind === "original_image") return "原图";
+  if (issue.kind === "english_translation_missing") return "英文缺译";
+  if (issue.kind === "table_en") return "表格 · 英文";
+  if (issue.kind === "list_en") return "列表 · 英文";
   return "";
 }
 
@@ -155,12 +172,12 @@ function issueActionLabel(issue: PreflightIssue): string {
   return "生成或上传";
 }
 
-async function fixCard(cardId: unknown) {
+async function fixCard(cardId: unknown, imageLanguage?: ImageLanguage) {
   if (author.value !== props.article.author || digest.value !== props.article.digest) {
     await saveMeta();
   }
   const card = props.article.cards.find((c) => c.id === cardId);
-  if (card) emit("openDraw", card);
+  if (card) emit("openDraw", card, imageLanguage);
 }
 
 async function restoreGroupIssue(groupId: unknown) {
@@ -243,6 +260,9 @@ onMounted(runCheck);
     <div class="modal-panel" role="dialog" aria-label="送入微信草稿箱">
       <div class="row modal-title-row">
         <h2>送稿检查与微信草稿箱</h2>
+        <span class="layout-mode-badge">
+          {{ article.readingLayout === "zh_then_en" ? "先中后英（单语分图）" : "逐段对照（双语图）" }}
+        </span>
         <i class="spacer" />
         <button type="button" class="close" :disabled="pushing" aria-label="关闭" @click="emit('close')">×</button>
       </div>
@@ -394,7 +414,7 @@ onMounted(runCheck);
           </div>
           <div
             v-for="(issue, idx) in preflight.issues"
-            :key="`${issue.kind || 'i'}-${issue.cardId || issue.field || idx}`"
+            :key="`${issue.kind || 'i'}-${issue.cardId || issue.nodeId || issue.field || ''}-${issue.imageLanguage || ''}-${issue.nodeType || ''}-${idx}`"
             class="preflight-issue-row"
           >
             <div class="preflight-issue-main">
@@ -412,9 +432,46 @@ onMounted(runCheck);
                 type="button"
                 class="outline"
                 :disabled="savingMeta || pushing"
-                @click="fixCard(issue.cardId)"
+                @click="fixCard(issue.cardId, issue.imageLanguage)"
               >
                 {{ issueActionLabel(issue) }}
+              </button>
+              <button
+                v-if="
+                  issue.nodeId &&
+                  (issue.kind === 'original_image' ||
+                    issue.kind === 'original_image_en' ||
+                    issue.kind === 'original_image_caption_en')
+                "
+                type="button"
+                class="outline"
+                :disabled="savingMeta || pushing"
+                @click="emit('locateNode', String(issue.nodeId), String(issue.kind || ''))"
+              >
+                去处理原图
+              </button>
+              <button
+                v-if="issue.nodeId && (issue.kind === 'table_en' || issue.kind === 'list_en')"
+                type="button"
+                class="outline"
+                :disabled="savingMeta || pushing"
+                @click="emit('locateNode', String(issue.nodeId), String(issue.kind || ''))"
+              >
+                去补译
+              </button>
+              <button
+                v-if="issue.kind === 'english_translation_missing'"
+                type="button"
+                class="outline"
+                @click="
+                  emit(
+                    'focusEditor',
+                    issue.nodeType === 'title' ? 'titleEn' : 'body',
+                    issue.nodeId ? String(issue.nodeId) : undefined,
+                  )
+                "
+              >
+                {{ issue.nodeType === "title" ? "去填英文标题" : "去补英文译文" }}
               </button>
               <button
                 v-if="issue.kind === 'card' && issue.groupId"

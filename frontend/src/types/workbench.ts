@@ -11,6 +11,16 @@ export type VisualMode = "inline" | "standalone";
 
 export type CardState = "pending" | "adopted" | "stale" | "failed";
 
+export type ReadingLayout = "paired" | "zh_then_en";
+
+export type ImageLanguage = "bilingual" | "zh" | "en";
+
+export type SplitImageLanguage = "zh" | "en";
+
+export type OriginalImageEnPolicy = "pending" | "en_screenshot" | "neutral_reuse" | "en_steps";
+
+export type OriginalImageSourceLanguage = "unknown" | "neutral" | "zh_ui";
+
 export type ReasoningEffortMode = "auto" | "none" | "low" | "high" | "max";
 
 export interface AuthState {
@@ -28,7 +38,15 @@ export interface AuthState {
   wechatConfigured?: boolean;
 }
 
-export type CardProgressState = "adopted" | "pending-adopt" | "generating" | "failed" | "stale" | "pending";
+export type CardProgressState =
+  | "adopted"
+  | "pending-adopt"
+  | "prompt-queued"
+  | "prompt-writing"
+  | "generating"
+  | "failed"
+  | "stale"
+  | "pending";
 
 export interface ArticleSummary {
   id: string;
@@ -37,6 +55,7 @@ export interface ArticleSummary {
   title: string;
   titleEn: string;
   author: string;
+  readingLayout?: ReadingLayout;
   status: string;
   coverUrl: string | null;
   coverReady: number;
@@ -66,6 +85,8 @@ export interface CardImageGeneration {
   id: string;
   articleId: string;
   cardId: string;
+  imageLanguage?: ImageLanguage;
+  sharedPlanVersion?: number;
   planVersion: number;
   status: "queued" | "running" | "completed" | "failed" | string;
   model: string;
@@ -81,6 +102,30 @@ export interface CardImageGeneration {
   updatedAt: string;
 }
 
+export interface CardVariantItem {
+  cardId: string;
+  imageLanguage: "zh" | "en";
+  sharedPlanVersion: number;
+  planVersion: number;
+  copyItems: string[][];
+  prompt: string;
+  ratio: string;
+  assetId: string | null;
+  imageUrl: string | null;
+  origImageUrl: string | null;
+  state: CardState;
+  updatedAt: string;
+  latestGeneration?: CardImageGeneration | null;
+}
+
+export interface SplitPromptStatus {
+  status: "ready" | "needs_repair" | "manual_conflict";
+  needsRepair: boolean;
+  manualConflict: boolean;
+  reason: string;
+  missingLanguages: SplitImageLanguage[];
+}
+
 export interface CardItem {
   id: string;
   articleId: string;
@@ -94,6 +139,7 @@ export interface CardItem {
   captionZh: string;
   captionEn: string;
   copyItems: string[][];
+  factManifest?: Record<string, unknown>;
   refIds: string[];
   ratio: string;
   prompt: string;
@@ -102,9 +148,15 @@ export interface CardItem {
   origImageUrl: string | null;
   state: CardState;
   sourceRevision: number;
+  sharedPlanVersion?: number;
   planVersion: number;
   updatedAt: string;
   latestGeneration?: CardImageGeneration | null;
+  variants?: {
+    zh?: CardVariantItem;
+    en?: CardVariantItem;
+  };
+  splitPromptStatus?: SplitPromptStatus | null;
 }
 
 export interface FigureGroup {
@@ -149,6 +201,7 @@ export interface ArticleDetail {
   titleEn: string;
   author: string;
   digest: string;
+  readingLayout: ReadingLayout;
   document: Record<string, unknown>;
   coverCardId: string | null;
   status: string;
@@ -167,6 +220,7 @@ export interface ArticleDetail {
 export interface PreviewResponse {
   articleId: string;
   revision: number;
+  readingLayout?: ReadingLayout;
   html: string;
   htmlBytes: number;
   hasBilingual: boolean;
@@ -176,14 +230,29 @@ export interface PreviewResponse {
 }
 
 export interface PreflightIssue {
-  kind?: "meta" | "job" | "cover" | "card" | "original_image" | "size" | string;
+  kind?:
+    | "meta"
+    | "job"
+    | "cover"
+    | "card"
+    | "original_image"
+    | "original_image_en"
+    | "original_image_caption_en"
+    | "english_translation_missing"
+    | "table_en"
+    | "list_en"
+    | "size"
+    | string;
   field?: string;
   jobId?: string;
   cardId?: string;
   groupId?: string;
   nodeId?: string;
+  nodeType?: string;
   cardNumber?: number;
   cardName?: string;
+  imageLanguage?: ImageLanguage;
+  enPolicy?: OriginalImageEnPolicy | string;
   state?: string;
   hasPendingCandidate?: boolean;
   isGenerating?: boolean;
@@ -198,6 +267,7 @@ export interface PreflightIssue {
 export interface PreflightResponse {
   ready: boolean;
   revision: number;
+  readingLayout?: ReadingLayout;
   htmlBytes: number;
   issues: PreflightIssue[];
 }
@@ -239,10 +309,15 @@ export interface RecoveryResponse {
 
 export interface CardSuggestionResponse {
   targetId: string;
+  cardId?: string;
+  imageLanguage?: SplitImageLanguage;
+  status?: "suggested" | "unchanged";
+  sharedPlanVersion?: number;
+  planVersion?: number;
   changeSummary: string;
   replacement: {
     cardType: CardType;
-    summary: string;
+    summary?: string;
     captionZh?: string;
     captionEn?: string;
     ratio: string;
@@ -254,10 +329,65 @@ export interface CardSuggestionResponse {
   warnings: string[];
 }
 
+export interface PrepareSplitPromptsItem {
+  cardId: string;
+  status: "prepared" | "unchanged";
+  sharedPlanVersion: number;
+  fingerprint: string;
+  zhPlanVersion: number;
+  enPlanVersion: number;
+}
+
+export interface PrepareSplitPromptsResponse {
+  revision: number;
+  items: PrepareSplitPromptsItem[];
+}
+
+export interface SplitBatchGenerateResponse {
+  operationId: string;
+  imageLanguage: SplitImageLanguage;
+  revision: number;
+  queued: Array<{ cardId: string; generationId: string }>;
+  skipped: Array<{ cardId: string; reason: "adopted" | "in_flight" | "pending_adopt" | "not_ready" | string }>;
+}
+
+export interface TranslatedTableBlock {
+  id: string;
+  type: "protectedTable";
+  sourceHash: string;
+  headersEn: string[];
+  rowsEn: string[][];
+}
+
+export interface TranslatedListBlock {
+  id: string;
+  type: "bulletList" | "orderedList";
+  sourceHash: string;
+  start: number | null;
+  enItems: string[][];
+}
+
+export interface TranslateBlocksResponse {
+  revision: number;
+  blocks: Array<TranslatedTableBlock | TranslatedListBlock>;
+}
+
+export interface OriginalImageResolutionResponse {
+  revision: number;
+  nodeId: string;
+  enPolicy: OriginalImageEnPolicy;
+  enAssetId: string | null;
+  enSteps: string;
+  captionEn: string;
+  sourceLanguage?: OriginalImageSourceLanguage;
+}
+
 export interface UploadedAsset {
   id: string;
   articleId: string;
   cardId: string | null;
+  imageLanguage?: ImageLanguage;
+  sharedPlanVersion?: number;
   planVersion: number;
   mimeType: string;
   width: number;

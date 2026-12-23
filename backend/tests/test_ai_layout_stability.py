@@ -200,7 +200,7 @@ def test_adaptive_split_limit_passed_to_model_and_validator(tmp_path: Path, monk
     client, app = _make_app(tmp_path, monkeypatch, handler)
     # 构造单个 384 汉字、无换行的超长段（上限应为 7）
     long_single_para = "医院信息系统里的诊断编码每天都在默默运转并直接关系到病历首页质量与医保结算准确度。" * 10
-    art = client.post("/api/articles", json={"text": f"# 长段测试\n\n{long_single_para}"}).json()
+    art = client.post("/api/articles", json={"text": f"# 长段测试\n\n{long_single_para}", "readingLayout": "paired"}).json()
 
     st = app.state.job_runner.start_auto_layout(art["id"], run_async=False)
     assert st["status"] == "completed"

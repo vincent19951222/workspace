@@ -11,13 +11,21 @@ import type {
   AuthState,
   CardImageGeneration,
   CardSuggestionResponse,
+  ImageLanguage,
   JobStatusResponse,
+  OriginalImageEnPolicy,
+  OriginalImageResolutionResponse,
+  OriginalImageSourceLanguage,
   PreflightResponse,
+  PrepareSplitPromptsResponse,
   PreviewResponse,
   PushRecord,
   RawInputResponse,
   ReasoningEffortMode,
   RecoveryResponse,
+  SplitBatchGenerateResponse,
+  SplitImageLanguage,
+  TranslateBlocksResponse,
   UploadedAsset,
 } from "@/types/workbench";
 
@@ -130,39 +138,128 @@ export const api = {
 
   updateCard: (cardId: string, body: Record<string, unknown>) =>
     request<ArticleDetail>(`/api/cards/${cardId}`, { method: "PATCH", body: JSON.stringify(body) }),
-  suggestCard: (cardId: string, feedback: string) =>
+  suggestCard: (
+    cardId: string,
+    feedback: string,
+    opts?: { imageLanguage?: SplitImageLanguage; sharedPlanVersion?: number; planVersion?: number },
+  ) =>
     request<CardSuggestionResponse>(`/api/cards/${cardId}/suggest`, {
       method: "POST",
-      body: JSON.stringify({ feedback }),
+      body: JSON.stringify({
+        feedback,
+        ...(opts?.imageLanguage ? { imageLanguage: opts.imageLanguage } : {}),
+        ...(opts?.sharedPlanVersion !== undefined ? { sharedPlanVersion: opts.sharedPlanVersion } : {}),
+        ...(opts?.planVersion !== undefined ? { planVersion: opts.planVersion } : {}),
+      }),
     }),
-  uploadCardAsset: (cardId: string, file: File) => {
+  prepareSplitPrompts: (articleId: string, revision: number, cardIds: string[]) =>
+    request<PrepareSplitPromptsResponse>(`/api/articles/${articleId}/prepare-split-prompts`, {
+      method: "POST",
+      body: JSON.stringify({ revision, cardIds }),
+    }),
+  batchGenerateImages: (
+    articleId: string,
+    body: {
+      revision: number;
+      operationId: string;
+      imageLanguage: SplitImageLanguage;
+      cardIds: string[];
+    },
+  ) =>
+    request<SplitBatchGenerateResponse>(`/api/articles/${articleId}/batch-generate-images`, {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+  translateBlocks: (articleId: string, revision: number, blockIds: string[]) =>
+    request<TranslateBlocksResponse>(`/api/articles/${articleId}/translate-blocks`, {
+      method: "POST",
+      body: JSON.stringify({ revision, blockIds }),
+    }),
+  resolveOriginalImageEn: (
+    articleId: string,
+    body: {
+      revision: number;
+      nodeId: string;
+      enPolicy: OriginalImageEnPolicy;
+      enSteps?: string;
+      captionEn?: string;
+      sourceLanguage?: OriginalImageSourceLanguage;
+      confirmNeutral?: boolean;
+      file?: File;
+    },
+  ) => {
+    const fd = new FormData();
+    fd.append("revision", String(body.revision));
+    fd.append("nodeId", body.nodeId);
+    fd.append("enPolicy", body.enPolicy);
+    if (body.enSteps !== undefined) fd.append("enSteps", body.enSteps);
+    if (body.captionEn !== undefined) fd.append("captionEn", body.captionEn);
+    if (body.sourceLanguage !== undefined) fd.append("sourceLanguage", body.sourceLanguage);
+    if (body.confirmNeutral !== undefined) fd.append("confirmNeutral", body.confirmNeutral ? "true" : "false");
+    if (body.file) fd.append("file", body.file);
+    return request<OriginalImageResolutionResponse>(`/api/articles/${articleId}/original-image/en-resolution`, {
+      method: "POST",
+      body: fd,
+    });
+  },
+  uploadCardAsset: (cardId: string, file: File, imageLanguage?: ImageLanguage) => {
     const fd = new FormData();
     fd.append("file", file);
+    if (imageLanguage) {
+      fd.append("imageLanguage", imageLanguage);
+    }
     return request<UploadedAsset>(`/api/cards/${cardId}/assets`, { method: "POST", body: fd });
   },
-  generateCardImage: (cardId: string, prompt?: string) =>
+  generateCardImage: (cardId: string, prompt?: string, imageLanguage?: ImageLanguage) =>
     request<CardImageGeneration>(`/api/cards/${cardId}/generate-image`, {
       method: "POST",
-      body: JSON.stringify(prompt !== undefined ? { prompt } : {}),
+      body: JSON.stringify({
+        ...(prompt !== undefined ? { prompt } : {}),
+        ...(imageLanguage !== undefined ? { imageLanguage } : {}),
+      }),
     }),
-  generateArticleImages: (articleId: string) =>
+  generateArticleImages: (articleId: string, imageLanguage?: ImageLanguage) =>
     request<{ items: CardImageGeneration[]; startedCount: number; skippedCount: number }>(
       `/api/articles/${articleId}/generate-images`,
-      { method: "POST" },
+      {
+        method: "POST",
+        body: JSON.stringify(imageLanguage !== undefined ? { imageLanguage } : {}),
+      },
     ),
   listArticleImageGenerations: (articleId: string) =>
     request<{ items: CardImageGeneration[] }>(`/api/articles/${articleId}/image-generations`),
   getImageGeneration: (generationId: string) =>
     request<CardImageGeneration>(`/api/image-generations/${generationId}`),
-  uploadOriginalImage: (articleId: string, nodeId: string, revision: number, file: File) => {
+  uploadOriginalImage: (
+    articleId: string,
+    nodeId: string,
+    revision: number,
+    file: File,
+    imageLanguage: ImageLanguage = "zh",
+  ) => {
     const fd = new FormData();
     fd.append("revision", String(revision));
+    fd.append("imageLanguage", imageLanguage);
     fd.append("file", file);
     return request<{ asset: UploadedAsset; article: ArticleDetail }>(
       `/api/articles/${articleId}/original-images/${nodeId}/upload`,
       { method: "POST", body: fd },
     );
   },
+  updateOriginalImagePolicy: (
+    articleId: string,
+    nodeId: string,
+    body: {
+      revision: number;
+      enPolicy: OriginalImageEnPolicy;
+      enSteps?: string;
+      captionEn?: string;
+    },
+  ) =>
+    request<ArticleDetail>(`/api/articles/${articleId}/original-images/${nodeId}`, {
+      method: "PATCH",
+      body: JSON.stringify(body),
+    }),
 
   startAutoLayout: (articleId: string) =>
     request<JobStatusResponse>(`/api/articles/${articleId}/auto-layout`, { method: "POST" }),

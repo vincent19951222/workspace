@@ -4,7 +4,14 @@ import AppIcon from "@/components/AppIcon.vue";
 import { api, ApiError } from "@/api/client";
 import { useCardSuggestStore } from "@/stores/cardSuggest";
 import { useUiStore } from "@/stores/ui";
-import type { ArticleDetail, CardItem, FigureGroup, UploadedAsset } from "@/types/workbench";
+import type {
+  ArticleDetail,
+  CardItem,
+  FigureGroup,
+  ImageLanguage,
+  ReadingLayout,
+  UploadedAsset,
+} from "@/types/workbench";
 
 const REF_LABELS: Record<string, string> = {
   elder: "老师傅",
@@ -18,22 +25,50 @@ const props = defineProps<{
   allCards: CardItem[];
   articleId: string;
   revision: number;
+  readingLayout?: ReadingLayout;
+  initialImageLanguage?: ImageLanguage;
 }>();
 
 const emit = defineEmits<{
   close: [];
   updated: [article: ArticleDetail];
   restored: [article: ArticleDetail];
-  switchCard: [card: CardItem];
-  generateImage: [card: CardItem, promptOverride?: string];
-  reviseCard: [card: CardItem, feedback: string];
+  switchCard: [card: CardItem, imageLanguage?: ImageLanguage];
+  generateImage: [card: CardItem, promptOverride?: string, imageLanguage?: ImageLanguage];
+  reviseCard: [card: CardItem, feedback: string, imageLanguage?: ImageLanguage];
 }>();
 
 const ui = useUiStore();
 const suggestStore = useCardSuggestStore();
 
+const isSplitBodyCard = computed(() => props.readingLayout === "zh_then_en" && !props.card.isCover);
+
+function resolveInitialLang(): ImageLanguage {
+  if (!isSplitBodyCard.value) return "bilingual";
+  if (props.initialImageLanguage === "en") return "en";
+  return "zh";
+}
+
+const activeImageLanguage = ref<ImageLanguage>(resolveInitialLang());
+
+const activeVariant = computed(() => {
+  if (activeImageLanguage.value === "zh") return props.card.variants?.zh || null;
+  if (activeImageLanguage.value === "en") return props.card.variants?.en || null;
+  return null;
+});
+
+const activePrompt = computed(() =>
+  activeImageLanguage.value === "bilingual" ? props.card.prompt : activeVariant.value?.prompt || "",
+);
+const activeImageUrl = computed(() =>
+  activeImageLanguage.value === "bilingual" ? props.card.imageUrl : activeVariant.value?.imageUrl || null,
+);
+const activeState = computed(() =>
+  activeImageLanguage.value === "bilingual" ? props.card.state : activeVariant.value?.state || "pending",
+);
+
 const drawerTab = ref<"visual" | "advanced">("visual");
-const promptDraft = ref(props.card.prompt);
+const promptDraft = ref(activePrompt.value);
 const dragOver = ref(false);
 const uploading = ref(false);
 const saving = ref(false);
@@ -49,14 +84,36 @@ const reviseExpanded = ref(false);
 const nowTick = ref(Date.now());
 let tickTimer: number | null = null;
 
-const suggestEntry = computed(() => suggestStore.getEntry(props.card.id));
+const suggestEntry = computed(() => suggestStore.getEntry(props.card.id, activeImageLanguage.value));
 
 const feedback = computed({
   get: () => suggestEntry.value?.feedback ?? "",
-  set: (val: string) => suggestStore.setFeedback(props.card.id, val),
+  set: (val: string) => suggestStore.setFeedback(props.card.id, val, activeImageLanguage.value),
 });
 
-const latestGen = computed(() => props.card.latestGeneration || null);
+const factManifestBlueprint = computed(() => {
+  const fm = props.card.factManifest as Record<string, unknown> | undefined;
+  const bp = fm?.blueprint as Record<string, unknown> | undefined;
+  if (!bp || !Array.isArray(bp.facts) || bp.facts.length === 0) return null;
+  return {
+    fingerprint: String(fm?.fingerprint || "").slice(0, 12),
+    facts: bp.facts as Array<{
+      id: string;
+      claimZh: string;
+      claimEn: string;
+      quantities?: Array<{ value: string; unit: string }>;
+      fieldNames?: string[];
+    }>,
+    steps: (Array.isArray(bp.steps) ? bp.steps : []) as string[],
+    exceptions: (Array.isArray(bp.exceptions) ? bp.exceptions : []) as Array<{ whenId: string; thenId: string }>,
+  };
+});
+
+const latestGen = computed(() =>
+  activeImageLanguage.value === "bilingual"
+    ? props.card.latestGeneration || null
+    : activeVariant.value?.latestGeneration || null,
+);
 const aiEnabled = computed(() => Boolean(ui.auth.aiConfigured));
 const aiImageEnabled = computed(() => Boolean(ui.auth.aiImageConfigured));
 
@@ -80,9 +137,9 @@ const activeCandidate = computed<UploadedAsset | null>(() => {
   return null;
 });
 
-const displayImageUrl = computed(() => activeCandidate.value?.url || props.card.imageUrl || "");
+const displayImageUrl = computed(() => activeCandidate.value?.url || activeImageUrl.value || "");
 const hasAnyImage = computed(() => Boolean(displayImageUrl.value));
-const canSideBySideCompare = computed(() => Boolean(activeCandidate.value && props.card.imageUrl));
+const canSideBySideCompare = computed(() => Boolean(activeCandidate.value && activeImageUrl.value));
 
 const elapsedSeconds = computed(() => {
   if (isRevising.value && suggestEntry.value?.startedAt) {
@@ -101,16 +158,40 @@ function cardShortLabel(c: CardItem): string {
   return c.isCover ? "封面" : `图 ${String(c.cardNumber).padStart(2, "0")}`;
 }
 
+function isCardSplitBody(c: CardItem): boolean {
+  return !c.isCover && props.readingLayout === "zh_then_en";
+}
+
+function cardTrackLang(c: CardItem): "zh" | "en" {
+  if (activeImageLanguage.value === "en") return "en";
+  return "zh";
+}
+
 function cardHasPending(c: CardItem): boolean {
+  if (isCardSplitBody(c)) {
+    const l = cardTrackLang(c);
+    const g = c.variants?.[l]?.latestGeneration;
+    return Boolean(g?.isPendingAdopt && g.asset);
+  }
   return Boolean(c.latestGeneration?.isPendingAdopt && c.latestGeneration?.asset);
 }
 
 function cardIsGenerating(c: CardItem): boolean {
+  if (isCardSplitBody(c)) {
+    const l = cardTrackLang(c);
+    const st = c.variants?.[l]?.latestGeneration?.status;
+    return st === "queued" || st === "running" || suggestStore.getEntry(c.id, l)?.status === "revising";
+  }
   const st = c.latestGeneration?.status;
   return st === "queued" || st === "running" || suggestStore.getEntry(c.id)?.status === "revising";
 }
 
 function cardIsFailed(c: CardItem): boolean {
+  if (isCardSplitBody(c)) {
+    const l = cardTrackLang(c);
+    const v = c.variants?.[l];
+    return v?.state === "failed" || v?.latestGeneration?.status === "failed" || suggestStore.getEntry(c.id, l)?.status === "error";
+  }
   return (
     c.state === "failed" ||
     c.latestGeneration?.status === "failed" ||
@@ -118,7 +199,20 @@ function cardIsFailed(c: CardItem): boolean {
   );
 }
 
+function cardIsStale(c: CardItem): boolean {
+  if (isCardSplitBody(c)) {
+    const l = cardTrackLang(c);
+    return c.variants?.[l]?.state === "stale";
+  }
+  return c.state === "stale";
+}
+
 function cardIsAdopted(c: CardItem): boolean {
+  if (isCardSplitBody(c)) {
+    const l = cardTrackLang(c);
+    const v = c.variants?.[l];
+    return !cardHasPending(c) && !cardIsGenerating(c) && !cardIsFailed(c) && !cardIsStale(c) && v?.state === "adopted" && Boolean(v?.imageUrl);
+  }
   return !cardHasPending(c) && !cardIsGenerating(c) && !cardIsFailed(c) && c.state === "adopted" && Boolean(c.imageUrl);
 }
 
@@ -126,17 +220,31 @@ function cardThumbUrl(c: CardItem): string | null {
   if (c.id === props.card.id && manualCandidate.value?.url) {
     return manualCandidate.value.url;
   }
+  if (isCardSplitBody(c)) {
+    const v = c.variants?.[cardTrackLang(c)];
+    return (v?.latestGeneration?.isPendingAdopt ? v.latestGeneration.asset?.url : v?.imageUrl) || null;
+  }
   if (cardHasPending(c) && c.latestGeneration?.asset?.url) {
     return c.latestGeneration.asset.url;
   }
   return c.imageUrl || null;
 }
 
+function emitSwitchCard(target: CardItem) {
+  const nextLang: ImageLanguage =
+    target.isCover || props.readingLayout !== "zh_then_en"
+      ? "bilingual"
+      : activeImageLanguage.value === "en"
+        ? "en"
+        : "zh";
+  emit("switchCard", target, nextLang);
+}
+
 function cardStripState(c: CardItem): "pending" | "generating" | "adopted" | "stale" | "failed" | "empty" {
   if (cardIsGenerating(c)) return "generating";
   if (cardHasPending(c) || (c.id === props.card.id && Boolean(manualCandidate.value))) return "pending";
   if (cardIsFailed(c)) return "failed";
-  if (c.state === "stale") return "stale";
+  if (cardIsStale(c)) return "stale";
   if (cardIsAdopted(c)) return "adopted";
   return "empty";
 }
@@ -175,24 +283,49 @@ const nextPendingCard = computed(() => findNextPendingCard(props.allCards, props
 const statusMeta = computed<{ text: string; tone: "pending" | "generating" | "adopted" | "stale" | "failed" | "empty" }>(() => {
   if (isRevising.value) return { text: "调整方案中…", tone: "generating" };
   if (isAiGenerating.value) return { text: "生图中…", tone: "generating" };
-  if (activeCandidate.value) return { text: props.card.imageUrl ? "新图待替换" : "新图待采用", tone: "pending" };
-  if (suggestError.value || aiGenFailed.value || props.card.state === "failed") return { text: "生成失败", tone: "failed" };
-  if (props.card.state === "stale" && props.card.imageUrl) return { text: "提示词已更新", tone: "stale" };
-  if (props.card.imageUrl) return { text: "已采用", tone: "adopted" };
+  if (activeCandidate.value) return { text: activeImageUrl.value ? "新图待替换" : "新图待采用", tone: "pending" };
+  if (suggestError.value || aiGenFailed.value || activeState.value === "failed") return { text: "生成失败", tone: "failed" };
+  if (activeState.value === "stale" && activeImageUrl.value) return { text: "提示词已更新", tone: "stale" };
+  if (activeImageUrl.value) return { text: "已采用", tone: "adopted" };
   return { text: "待制作", tone: "empty" };
 });
 
 const adoptButtonLabel = computed(() => {
   if (saving.value) return "正在采用…";
-  if (nextPendingCard.value) {
-    return props.card.imageUrl ? "采用并看下一张" : "采用这张图并看下一张";
+  if (isSplitBodyCard.value) {
+    const langName = activeImageLanguage.value === "zh" ? "中文图" : "英文图";
+    return activeImageUrl.value ? `采用并替换${langName}` : `采用这张${langName}`;
   }
-  return props.card.imageUrl ? "采用并替换旧图" : "采用这张图";
+  if (nextPendingCard.value) {
+    return activeImageUrl.value ? "采用并看下一张" : "采用这张图并看下一张";
+  }
+  return activeImageUrl.value ? "采用并替换旧图" : "采用这张图";
 });
 
 const reviseIsPrimary = computed(
-  () => !activeCandidate.value && Boolean(props.card.imageUrl) && Boolean(feedback.value.trim()),
+  () => !activeCandidate.value && Boolean(activeImageUrl.value) && Boolean(feedback.value.trim()),
 );
+
+function variantDotTone(lang: "zh" | "en"): string {
+  const v = props.card.variants?.[lang];
+  const g = v?.latestGeneration;
+  if (g?.status === "queued" || g?.status === "running") return "generating";
+  if (g?.isPendingAdopt && g?.asset) return "pending";
+  if (v?.state === "failed" || g?.status === "failed") return "failed";
+  if (v?.state === "stale") return "stale";
+  if (v?.state === "adopted" && v?.imageUrl) return "adopted";
+  return "empty";
+}
+
+function switchImageLanguage(lang: "zh" | "en") {
+  if (activeImageLanguage.value === lang) return;
+  activeImageLanguage.value = lang;
+  promptDraft.value = activePrompt.value;
+  manualCandidate.value = null;
+  compareMode.value = false;
+  zoomed.value = false;
+  uploadError.value = "";
+}
 
 const sourceLines = computed(() => {
   if (!props.group) return [];
@@ -219,9 +352,10 @@ function computeDefaultReviseExpanded(): boolean {
 }
 
 watch(
-  () => props.card.id,
+  [() => props.card.id, () => props.readingLayout, () => props.initialImageLanguage],
   () => {
-    promptDraft.value = props.card.prompt;
+    activeImageLanguage.value = resolveInitialLang();
+    promptDraft.value = activePrompt.value;
     manualCandidate.value = null;
     compareMode.value = false;
     zoomed.value = false;
@@ -259,7 +393,7 @@ watch(
 );
 
 watch(
-  () => props.card.prompt,
+  () => activePrompt.value,
   (nextPrompt, prevPrompt) => {
     if (promptDraft.value === prevPrompt || !promptDraft.value.trim()) {
       promptDraft.value = nextPrompt;
@@ -305,11 +439,12 @@ function toggleCompare() {
 
 async function savePromptIfChanged(): Promise<string> {
   const trimmed = promptDraft.value.trim();
-  if (!trimmed || trimmed === props.card.prompt) return trimmed;
+  if (!trimmed || trimmed === activePrompt.value) return trimmed;
   saving.value = true;
   try {
     const updated = await api.updateCard(props.card.id, {
       revision: props.revision,
+      imageLanguage: activeImageLanguage.value,
       prompt: trimmed,
     });
     emit("updated", updated);
@@ -334,8 +469,8 @@ async function triggerAiGenerate() {
   zoomed.value = false;
   uploadError.value = "";
   drawerTab.value = "visual";
-  suggestStore.clearNotice(props.card.id);
-  emit("generateImage", props.card, trimmed);
+  suggestStore.clearNotice(props.card.id, activeImageLanguage.value);
+  emit("generateImage", props.card, trimmed, activeImageLanguage.value);
 }
 
 function triggerRevise() {
@@ -343,12 +478,16 @@ function triggerRevise() {
     ui.showToast("请先说说想怎么改");
     return;
   }
+  if (isSplitBodyCard.value && !factManifestBlueprint.value) {
+    ui.showToast("当前卡片缺少共享事实蓝图，请先点击「修复分图提示词」后再执行单语改图");
+    return;
+  }
   reviseExpanded.value = true;
   manualCandidate.value = null;
   compareMode.value = false;
   zoomed.value = false;
   drawerTab.value = "visual";
-  emit("reviseCard", props.card, feedback.value.trim());
+  emit("reviseCard", props.card, feedback.value.trim(), activeImageLanguage.value);
 }
 
 async function copyPrompt() {
@@ -365,7 +504,7 @@ async function handleFile(file: File | undefined | null) {
   uploadError.value = "";
   uploading.value = true;
   try {
-    manualCandidate.value = await api.uploadCardAsset(props.card.id, file);
+    manualCandidate.value = await api.uploadCardAsset(props.card.id, file, activeImageLanguage.value);
     compareMode.value = false;
     zoomed.value = false;
     drawerTab.value = "visual";
@@ -401,18 +540,27 @@ async function adoptCandidate() {
   const target = activeCandidate.value;
   if (!target || saving.value) return;
   const currentId = props.card.id;
-  const adoptedLabel = label.value;
+  const currentLang = activeImageLanguage.value;
+  const langTag = currentLang === "zh" ? "（中文版）" : currentLang === "en" ? "（英文版）" : "";
+  const adoptedLabel = `${label.value}${langTag}`;
   saving.value = true;
   try {
     const updated = await api.updateCard(currentId, {
       revision: props.revision,
+      imageLanguage: currentLang,
       adoptAssetId: target.id,
     });
     manualCandidate.value = null;
     compareMode.value = false;
     zoomed.value = false;
-    suggestStore.clearNotice(currentId);
+    suggestStore.clearNotice(currentId, currentLang);
     emit("updated", updated);
+
+    if (isSplitBodyCard.value) {
+      // 保持当前单语轨不变，不自动切轨干扰用户操作
+      ui.showToast(`${adoptedLabel} 已采用`);
+      return;
+    }
 
     const updatedById = new Map(updated.cards.map((c) => [c.id, c]));
     const freshActiveCards = props.allCards.map((c) => updatedById.get(c.id) || c);
@@ -446,6 +594,7 @@ async function confirmStale() {
   try {
     const updated = await api.updateCard(props.card.id, {
       revision: props.revision,
+      imageLanguage: activeImageLanguage.value,
       confirmStaleImage: true,
     });
     emit("updated", updated);
@@ -499,12 +648,12 @@ function onKeydown(e: KeyboardEvent) {
 
   if (e.key === "ArrowLeft" && prevCard.value) {
     e.preventDefault();
-    emit("switchCard", prevCard.value);
+    emitSwitchCard(prevCard.value);
     return;
   }
   if (e.key === "ArrowRight" && nextCard.value) {
     e.preventDefault();
-    emit("switchCard", nextCard.value);
+    emitSwitchCard(nextCard.value);
     return;
   }
   if (e.key === " " && !isInteractiveTarget(e.target) && hasAnyImage.value && !compareMode.value) {
@@ -577,7 +726,7 @@ onBeforeUnmount(() => {
             <div class="lb-canvas-meta">
               <span v-if="compareMode" class="lb-canvas-tag is-new">左右并排对比</span>
               <span v-else-if="activeCandidate" class="lb-canvas-tag is-new">新生成预览 · 请核对文字与细节</span>
-              <span v-else-if="card.imageUrl" class="lb-canvas-tag">当前已采用配图</span>
+              <span v-else-if="activeImageUrl" class="lb-canvas-tag">当前已采用配图</span>
               <span v-if="activeCandidate?.width && activeCandidate?.height && !compareMode" class="lb-canvas-dim">
                 {{ activeCandidate.width }} × {{ activeCandidate.height }}
               </span>
@@ -639,7 +788,7 @@ onBeforeUnmount(() => {
             <figure class="lb-compare-pane">
               <figcaption class="lb-compare-label">当前旧图</figcaption>
               <div class="lb-compare-frame">
-                <img :src="card.imageUrl!" alt="当前旧图" />
+                <img :src="activeImageUrl!" alt="当前旧图" />
               </div>
             </figure>
             <figure class="lb-compare-pane is-new">
@@ -696,6 +845,28 @@ onBeforeUnmount(() => {
         <!-- Right: Seamless Two-Zone Sidebar (Top: AI Revise · Bottom: Commanding Adopt Stage) -->
         <aside class="lb-sidebar">
           <div class="lb-sidebar-top">
+            <div v-if="isSplitBodyCard" class="lb-lang-switch" role="tablist" aria-label="单语配图切换">
+              <button
+                type="button"
+                role="tab"
+                :aria-selected="activeImageLanguage === 'zh' ? 'true' : 'false'"
+                :class="{ on: activeImageLanguage === 'zh' }"
+                @click="switchImageLanguage('zh')"
+              >
+                <span class="lb-lang-dot" :class="`is-${variantDotTone('zh')}`" />
+                中文图 (ZH)
+              </button>
+              <button
+                type="button"
+                role="tab"
+                :aria-selected="activeImageLanguage === 'en' ? 'true' : 'false'"
+                :class="{ on: activeImageLanguage === 'en' }"
+                @click="switchImageLanguage('en')"
+              >
+                <span class="lb-lang-dot" :class="`is-${variantDotTone('en')}`" />
+                英文图 (EN)
+              </button>
+            </div>
             <div class="seg-tabs lb-tabs" role="tablist">
               <button type="button" :class="{ on: drawerTab === 'visual' }" @click="drawerTab = 'visual'">
                 审图与改图
@@ -741,8 +912,8 @@ onBeforeUnmount(() => {
               class="lb-decision-card"
               :class="{
                 'is-pending': Boolean(activeCandidate),
-                'is-stale': !activeCandidate && Boolean(card.imageUrl) && card.state === 'stale',
-                'is-adopted': !activeCandidate && Boolean(card.imageUrl) && card.state !== 'stale',
+                'is-stale': !activeCandidate && Boolean(activeImageUrl) && activeState === 'stale',
+                'is-adopted': !activeCandidate && Boolean(activeImageUrl) && activeState !== 'stale',
               }"
             >
               <!-- State A: Pending Adopt -->
@@ -750,10 +921,10 @@ onBeforeUnmount(() => {
                 <div class="lb-decision-header">
                   <div class="lb-decision-badge">
                     <AppIcon name="done" />
-                    <span>{{ card.imageUrl ? "新图待替换" : "新图已就绪" }}</span>
+                    <span>{{ activeImageUrl ? "新图待替换" : "新图已就绪" }}</span>
                   </div>
                   <h3 class="lb-decision-headline">
-                    {{ card.imageUrl ? "核对新图后一键替换旧图" : "核对文字与构图，无误即可采用" }}
+                    {{ activeImageUrl ? "核对新图后一键替换旧图" : "核对文字与构图，无误即可采用" }}
                   </h3>
                   <p class="lb-decision-desc">
                     {{
@@ -809,18 +980,18 @@ onBeforeUnmount(() => {
               </template>
 
               <!-- State B: Already Adopted / Stale -->
-              <template v-else-if="card.imageUrl">
+              <template v-else-if="activeImageUrl">
                 <div class="lb-decision-header">
-                  <div class="lb-decision-badge" :class="{ 'is-warn': card.state === 'stale' }">
-                    <AppIcon :name="card.state === 'stale' ? 'pending' : 'done'" />
-                    <span>{{ card.state === "stale" ? "提示词已更新" : "当前已采用" }}</span>
+                  <div class="lb-decision-badge" :class="{ 'is-warn': activeState === 'stale' }">
+                    <AppIcon :name="activeState === 'stale' ? 'pending' : 'done'" />
+                    <span>{{ activeState === "stale" ? "提示词已更新" : "当前已采用" }}</span>
                   </div>
                   <h3 class="lb-decision-headline">
-                    {{ card.state === "stale" ? "当前仍在使用旧图" : "这张配图已生效" }}
+                    {{ activeState === "stale" ? "当前仍在使用旧图" : "这张配图已生效" }}
                   </h3>
                   <p class="lb-decision-desc">
                     {{
-                      card.state === "stale"
+                      activeState === "stale"
                         ? "可按新提示词重新绘制，或确认继续保留旧图"
                         : "满意可直接审下一张，想调整可在下方输入修改意见"
                     }}
@@ -828,7 +999,7 @@ onBeforeUnmount(() => {
                 </div>
 
                 <button
-                  v-if="nextPendingCard"
+                  v-if="!isSplitBodyCard && nextPendingCard"
                   ref="primaryActionBtnRef"
                   type="button"
                   class="primary lb-adopt-hero"
@@ -844,15 +1015,15 @@ onBeforeUnmount(() => {
                     :ref="!nextPendingCard ? 'primaryActionBtnRef' : undefined"
                     type="button"
                     class="lb-sub-btn"
-                    :class="card.state === 'stale' ? 'primary' : 'outline'"
+                    :class="activeState === 'stale' ? 'primary' : 'outline'"
                     :disabled="isBusy || !promptDraft.trim()"
                     @click="triggerAiGenerate"
                   >
                     <AppIcon name="refresh" />
-                    {{ card.state === "stale" ? "按新词重绘" : "换一张" }}
+                    {{ activeState === "stale" ? "按新词重绘" : "换一张" }}
                   </button>
                   <button
-                    v-if="card.state === 'stale' && !isBusy"
+                    v-if="activeState === 'stale' && !isBusy"
                     type="button"
                     class="outline lb-sub-btn"
                     :disabled="saving"
@@ -924,6 +1095,21 @@ onBeforeUnmount(() => {
               </button>
 
               <div v-if="reviseExpanded" :id="`revise-panel-${card.id}`" class="lb-revise-body">
+                <p
+                  v-if="isSplitBodyCard"
+                  style="
+                    margin: 0 0 8px;
+                    padding: 6px 8px;
+                    border-radius: 6px;
+                    background: var(--subtle);
+                    border: 1px solid var(--line);
+                    color: var(--muted);
+                    font-size: 11.5px;
+                    line-height: 1.5;
+                  "
+                >
+                  仅修订当前「{{ activeImageLanguage === "en" ? "英文版 EN" : "中文版 ZH" }}」构图与措辞，锁定共享事实蓝图不变，不影响另一语种。
+                </p>
                 <label class="drawer-section-label" :for="`revise-input-${card.id}`">
                   告诉 AI 怎么改
                 </label>
@@ -933,9 +1119,13 @@ onBeforeUnmount(() => {
                   class="pop-textarea lb-revise-textarea"
                   :disabled="isRevising"
                   :placeholder="
-                    card.isCover
-                      ? '例如：换成科技蓝背景 / 加上小机器人互动 / 放大标题'
-                      : '例如：修正某个错别字 / 减少图中文字 / 换成四格漫画'
+                    isSplitBodyCard
+                      ? activeImageLanguage === 'en'
+                        ? '例如：Shorten label wording / enlarge key callout / cleaner whitespace'
+                        : '例如：放大重点字号 / 增加留白 / 调整中文措辞更口语'
+                      : card.isCover
+                        ? '例如：换成科技蓝背景 / 加上小机器人互动 / 放大标题'
+                        : '例如：修正某个错别字 / 减少图中文字 / 换成四格漫画'
                   "
                 />
                 <div class="lb-chip-row">
@@ -946,13 +1136,15 @@ onBeforeUnmount(() => {
                     @click="
                       feedback = card.isCover
                         ? '背景换成更丰富的科技蓝与暖橙对比，突出双 IP 互动'
-                        : '减少文字，增加 IP 插画场景占比并换更丰富的主题色'
+                        : isSplitBodyCard && activeImageLanguage === 'en'
+                          ? 'Increase whitespace and make English callout labels larger for mobile readability'
+                          : '减少文字，增加 IP 插画场景占比并换更丰富的主题色'
                     "
                   >
                     画面更丰富
                   </button>
                   <button
-                    v-if="!card.isCover"
+                    v-if="!card.isCover && !isSplitBodyCard"
                     type="button"
                     class="chip-btn"
                     :disabled="isRevising"
@@ -965,7 +1157,12 @@ onBeforeUnmount(() => {
                     type="button"
                     class="chip-btn"
                     :disabled="isRevising"
-                    @click="feedback = '精简图中小字，只保留最核心的中文关键词并放大字号'"
+                    @click="
+                      feedback =
+                        isSplitBodyCard && activeImageLanguage === 'en'
+                          ? 'Make the English wording tighter while keeping all numbers and field names verbatim'
+                          : '精简图中小字，只保留最核心的中文关键词并放大字号'
+                    "
                   >
                     字更少更大
                   </button>
@@ -979,7 +1176,17 @@ onBeforeUnmount(() => {
                 >
                   <span v-if="isRevising" class="ai-pulse-dot" />
                   <AppIcon v-else name="edit" />
-                  {{ isRevising ? "调整中…" : aiImageEnabled ? "按意见改图并重生成" : "按意见更新提示词" }}
+                  {{
+                    isRevising
+                      ? "调整中…"
+                      : isSplitBodyCard
+                        ? aiImageEnabled
+                          ? `修订${activeImageLanguage === "en" ? "英文版" : "中文版"}并重绘`
+                          : `修订${activeImageLanguage === "en" ? "英文版" : "中文版"}提示词`
+                        : aiImageEnabled
+                          ? "按意见改图并重生成"
+                          : "按意见更新提示词"
+                  }}
                 </button>
               </div>
             </div>
@@ -1061,6 +1268,32 @@ onBeforeUnmount(() => {
                 </div>
               </div>
 
+              <div v-if="isSplitBodyCard && factManifestBlueprint" class="drawer-block">
+                <div class="row" style="margin-bottom: 6px">
+                  <strong class="drawer-section-label">共享事实清单（中英同源校验）</strong>
+                  <i class="spacer" />
+                  <small style="color: var(--muted); font-size: 11px">
+                    shared v{{ card.sharedPlanVersion || 1 }} · {{ factManifestBlueprint.fingerprint }}
+                  </small>
+                </div>
+                <div class="drawer-source-box" style="font-size: 12px">
+                  <div
+                    v-for="fact in factManifestBlueprint.facts"
+                    :key="fact.id"
+                    style="margin-bottom: 8px; padding-bottom: 6px; border-bottom: 1px dashed var(--line)"
+                  >
+                    <div><strong>{{ fact.id }}</strong> · {{ fact.claimZh }}</div>
+                    <div style="color: var(--muted); margin-top: 2px">{{ fact.claimEn }}</div>
+                  </div>
+                  <div v-if="factManifestBlueprint.steps.length" style="color: var(--muted); font-size: 11.5px">
+                    步骤顺序：{{ factManifestBlueprint.steps.join(" → ") }}
+                  </div>
+                  <div v-if="factManifestBlueprint.exceptions.length" style="color: var(--muted); font-size: 11.5px; margin-top: 2px">
+                    条件例外：{{ factManifestBlueprint.exceptions.map((e) => `${e.whenId} ⇒ ${e.thenId}`).join("；") }}
+                  </div>
+                </div>
+              </div>
+
               <div v-if="!card.isCover && group" class="drawer-block">
                 <strong class="drawer-section-label" style="margin-bottom: 8px">被替换原文</strong>
                 <div class="drawer-source-box">
@@ -1069,10 +1302,19 @@ onBeforeUnmount(() => {
                     <div v-if="line.en" style="color: var(--muted); font-size: 12px; margin-top: 2px">{{ line.en }}</div>
                   </div>
                 </div>
-                <button type="button" class="outline" :disabled="isBusy" @click="restoreGroupText">
+                <button
+                  v-if="!isSplitBodyCard || activeImageLanguage === 'zh'"
+                  type="button"
+                  class="outline"
+                  :disabled="isBusy"
+                  @click="restoreGroupText"
+                >
                   <AppIcon name="undo" />
                   {{ group.cardIds.length > 1 ? "撤回本组配图，恢复原文" : "不要这张图，恢复文字" }}
                 </button>
+                <small v-else style="color: var(--muted); font-size: 12px">
+                  如需撤回配图并恢复原文，请切到「中文图 (ZH)」操作。
+                </small>
               </div>
             </div>
 
@@ -1100,7 +1342,7 @@ onBeforeUnmount(() => {
           :disabled="!prevCard"
           :title="prevCard ? `上一张：${cardShortLabel(prevCard)}` : '已是第一张'"
           aria-label="上一张"
-          @click="prevCard && emit('switchCard', prevCard)"
+          @click="prevCard && emitSwitchCard(prevCard)"
         >
           <AppIcon name="chevronLeft" />
         </button>
@@ -1114,7 +1356,7 @@ onBeforeUnmount(() => {
             :class="[`is-${cardStripState(c)}`, { 'is-active': c.id === card.id }]"
             :aria-selected="c.id === card.id"
             :title="`${cardShortLabel(c)} · ${c.isCover ? '公众号头图' : c.name || '正文配图'}`"
-            @click="emit('switchCard', c)"
+            @click="emitSwitchCard(c)"
           >
             <div class="lb-strip-thumb">
               <img v-if="cardThumbUrl(c)" :src="cardThumbUrl(c)!" :alt="cardShortLabel(c)" />
@@ -1140,7 +1382,7 @@ onBeforeUnmount(() => {
           :disabled="!nextCard"
           :title="nextCard ? `下一张：${cardShortLabel(nextCard)}` : '已是最后一张'"
           aria-label="下一张"
-          @click="nextCard && emit('switchCard', nextCard)"
+          @click="nextCard && emitSwitchCard(nextCard)"
         >
           <AppIcon name="chevronRight" />
         </button>

@@ -8,13 +8,24 @@ import AppIcon from "@/components/AppIcon.vue";
 import ConvertModal from "@/components/ConvertModal.vue";
 import DiffCompareModal from "@/components/DiffCompareModal.vue";
 import DrawDrawer from "@/components/DrawDrawer.vue";
+import EnglishListEditor, { type ListSegmentInfo } from "@/components/EnglishListEditor.vue";
+import EnglishOriginalImagePanel from "@/components/EnglishOriginalImagePanel.vue";
+import EnglishTableEditor from "@/components/EnglishTableEditor.vue";
 import PreflightModal from "@/components/PreflightModal.vue";
 import RawInputModal from "@/components/RawInputModal.vue";
 import RecoveryModal from "@/components/RecoveryModal.vue";
-import type { WorkbenchEditorBus } from "@/components/FigureGroupNodeView.vue";
+import SplitEnBlockEditor from "@/components/SplitEnBlockEditor.vue";
+import SplitFigureCard from "@/components/SplitFigureCard.vue";
+import type {
+  FlashingTargetState,
+  JumpBlockKind,
+  WorkbenchEditorBus,
+} from "@/components/FigureGroupNodeView.vue";
 import { api, ApiError } from "@/api/client";
 import {
   buildWorkbenchExtensions,
+  closeMainHistoryGroup,
+  deleteCurrentBilingualBlock,
   extractSelectedPairIds,
   insertBilingualHeadingAfter,
   normalizeDocBeforeSave,
@@ -22,6 +33,12 @@ import {
   updateBilingualViewState,
   type EditorViewMode,
 } from "@/editor/extensions";
+import {
+  replaceMainDocWithoutHistory,
+  threeWayMergeArticle,
+  updateBlockAttrsInMainEditor,
+  type ArticleSnapshotForMerge,
+} from "@/editor/splitBridge";
 import { useCardSuggestStore } from "@/stores/cardSuggest";
 import { useUiStore } from "@/stores/ui";
 import { deriveArticleStage, type StageKey } from "@/utils/articleStage";
@@ -31,8 +48,15 @@ import type {
   CardImageGeneration,
   CardItem,
   CardProgressState,
+  ImageLanguage,
   JobStatusResponse,
+  OriginalImageEnPolicy,
+  OriginalImageSourceLanguage,
   PreviewResponse,
+  ReadingLayout,
+  SplitImageLanguage,
+  TranslatedListBlock,
+  TranslatedTableBlock,
 } from "@/types/workbench";
 
 const LAST_OPENED_ARTICLE_KEY = "hitWorkbenchLastArticleId";
@@ -100,11 +124,11 @@ function syncTitleHeights() {
 
 function handleTitleInput() {
   syncTitleHeights();
-  scheduleSave();
+  markLocalDirtyAndScheduleSave();
 }
 
 function handleAuthorInput() {
-  scheduleSave();
+  markLocalDirtyAndScheduleSave();
 }
 
 function togglePreviewExpanded(next?: boolean) {
@@ -144,12 +168,13 @@ function focusAuthorInput() {
 
 async function openPreflight() {
   if (!article.value) return;
-  if (saveStatus.value === "saving") await flushSave();
+  const ok = await flushAllPendingBeforeAction("打开送稿检查前");
+  if (!ok) return;
   showPreflight.value = true;
 }
 
 function focusAfterZhTitle() {
-  if (editorViewMode.value === "bilingual" && titleEnInputRef.value) {
+  if (isLegacyPaired.value && editorViewMode.value === "bilingual" && titleEnInputRef.value) {
     titleEnInputRef.value.focus();
     return;
   }
@@ -191,11 +216,13 @@ function pruneExpandedPairIds(doc: Record<string, unknown> | null | undefined) {
 
 function syncViewPluginState(options?: { moveSelectionToPairZh?: string; ensureVisibleSelection?: boolean }) {
   if (!editor.value) return;
+  const splitMode = isSplitLayout.value;
   updateBilingualViewState(
     editor.value,
     {
-      mode: editorViewMode.value,
-      expandedPairIds: expandedPairIds.value,
+      mode: splitMode ? "zh" : editorViewMode.value,
+      splitForceHideEn: splitMode,
+      expandedPairIds: splitMode ? new Set() : expandedPairIds.value,
       isTranslating: isAiTranslating.value,
     },
     options,
@@ -203,6 +230,7 @@ function syncViewPluginState(options?: { moveSelectionToPairZh?: string; ensureV
 }
 
 function togglePairEn(pairId: string) {
+  if (!isLegacyPaired.value) return;
   const next = new Set(expandedPairIds.value);
   const wasExpanded = next.has(pairId);
   if (wasExpanded) {
@@ -241,6 +269,7 @@ function findScrollAnchor(container: HTMLElement): { el: HTMLElement; offsetTop:
 }
 
 function switchEditorViewMode(nextMode: EditorViewMode) {
+  if (!isLegacyPaired.value) return;
   if (editorViewMode.value === nextMode) return;
   const container = editorScrollRef.value;
   const atDocumentTop = !container || container.scrollTop <= 16;
@@ -271,6 +300,7 @@ function switchEditorViewMode(nextMode: EditorViewMode) {
 }
 
 function onViewModeKeydown(e: KeyboardEvent) {
+  if (!isLegacyPaired.value) return;
   if (e.key !== "ArrowLeft" && e.key !== "ArrowRight") return;
   e.preventDefault();
   const nextMode: EditorViewMode = editorViewMode.value === "zh" ? "bilingual" : "zh";
@@ -282,9 +312,11 @@ function onViewModeKeydown(e: KeyboardEvent) {
   });
 }
 
-// Drawer / Modals
+// Drawer / Modals & Split-Editor State
 const flashingCardId = ref<string | null>(null);
+const flashingTarget = ref<FlashingTargetState | null>(null);
 const drawCardId = ref<string | null>(null);
+const drawImageLanguage = ref<ImageLanguage>("bilingual");
 const returnToPreflight = ref(false);
 const showRecovery = ref(false);
 const showPreflight = ref(false);
@@ -308,6 +340,22 @@ const pacingPanelExpanded = ref(false);
 const convertDialog = ref<{ pairIds: string[]; previewLines: { zh: string; en: string }[] } | null>(null);
 const convertBusy = ref(false);
 
+// Split-editor reactive projection, IME/draft guards & serial save queue
+const docVersion = ref(0);
+const activeEnBlockId = ref<string | null>(null);
+const enSubComposing = ref(false);
+const enSubSelTick = ref(0);
+const enSubRefs = new Map<string, InstanceType<typeof SplitEnBlockEditor>>();
+const dirtyBlockDrafts = ref<Set<string>>(new Set());
+const pendingMergedRemote = ref<{ articleId: string; saved: ArticleDetail } | null>(null);
+const jumpRegistry = new Map<string, HTMLElement>();
+let flashTimer: number | undefined;
+
+let localChangeSeq = 0;
+let savedChangeSeq = 0;
+let activeSavePromise: Promise<boolean> | null = null;
+let lastSyncedSnapshot: ArticleSnapshotForMerge | null = null;
+
 let saveTimer: number | undefined;
 let jobPollTimer: number | undefined;
 let jobPollErrorCount = 0;
@@ -326,9 +374,27 @@ const bodyCards = computed<CardItem[]>(() => {
   return article.value.cards.filter((c) => !c.isCover && (!c.groupId || activeGroupIds.has(c.groupId)));
 });
 
-const bodyReadyCount = computed(
-  () => bodyCards.value.filter((c) => c.state === "adopted" && Boolean(c.imageUrl)).length,
+const isLegacyPaired = computed(() => article.value?.readingLayout === "paired");
+const isSplitLayout = computed(() => article.value?.readingLayout === "zh_then_en");
+const readingLayout = computed<ReadingLayout>(() => article.value?.readingLayout || "zh_then_en");
+
+const bodyReadyCount = computed(() => {
+  if (readingLayout.value === "zh_then_en") {
+    let ready = 0;
+    for (const c of bodyCards.value) {
+      if (c.variants?.zh?.state === "adopted" && c.variants.zh.imageUrl) ready += 1;
+      if (c.variants?.en?.state === "adopted" && c.variants.en.imageUrl) ready += 1;
+    }
+    return ready;
+  }
+  return bodyCards.value.filter((c) => c.state === "adopted" && Boolean(c.imageUrl)).length;
+});
+
+const bodyTotalSlots = computed(() =>
+  readingLayout.value === "zh_then_en" ? bodyCards.value.length * 2 : bodyCards.value.length,
 );
+
+const totalVisualSlots = computed(() => (coverCard.value ? 1 : 0) + bodyTotalSlots.value);
 
 const coverReadyCount = computed(() =>
   coverCard.value && coverCard.value.state === "adopted" && coverCard.value.imageUrl ? 1 : 0,
@@ -339,7 +405,11 @@ const allActiveCards = computed<CardItem[]>(() =>
 );
 
 const cardNavGeneratingCount = computed(
-  () => allActiveCards.value.filter((c) => cardProgressState(c) === "generating").length,
+  () =>
+    allActiveCards.value.filter((c) => {
+      const st = cardProgressState(c);
+      return st === "generating" || st === "prompt-queued" || st === "prompt-writing";
+    }).length,
 );
 
 const cardNavPendingAdoptCount = computed(
@@ -354,9 +424,68 @@ const cardNavStaleCount = computed(
   () => allActiveCards.value.filter((c) => cardProgressState(c) === "stale").length,
 );
 
-const cardNavMissingCount = computed(
-  () => allActiveCards.value.filter((c) => cardProgressState(c) === "pending").length,
-);
+const splitMissingBreakdown = computed(() => {
+  if (readingLayout.value !== "zh_then_en") {
+    return { cover: 0, zh: 0, en: 0 };
+  }
+  let cover = 0;
+  if (
+    coverCard.value &&
+    coverReadyCount.value === 0 &&
+    !isCoverGeneratingAny.value &&
+    !coverHasPendingCandidate.value &&
+    !isCoverErrorState.value &&
+    coverCard.value.state !== "stale"
+  ) {
+    cover = 1;
+  }
+  let zh = 0;
+  let en = 0;
+  for (const c of bodyCards.value) {
+    const pSt = cardProgressState(c);
+    if (pSt === "prompt-queued" || pSt === "prompt-writing") continue;
+    for (const lang of ["zh", "en"] as const) {
+      const v = c.variants?.[lang];
+      const gen = v?.latestGeneration;
+      const sug = suggestStore.getEntry(c.id, lang);
+      const isAdopted = v?.state === "adopted" && Boolean(v.imageUrl);
+      const isGenerating = gen?.status === "queued" || gen?.status === "running" || sug?.status === "revising";
+      const isPendingAdopt = Boolean(gen?.isPendingAdopt && gen?.asset);
+      const isFailed =
+        gen?.status === "failed" ||
+        sug?.status === "error" ||
+        v?.state === "failed" ||
+        (pSt === "failed" && !v?.prompt?.trim());
+      const isStale = v?.state === "stale";
+      if (!isAdopted && !isGenerating && !isPendingAdopt && !isFailed && !isStale) {
+        if (lang === "zh") zh += 1;
+        else en += 1;
+      }
+    }
+  }
+  return { cover, zh, en };
+});
+
+const cardNavMissingCount = computed(() => {
+  if (readingLayout.value === "zh_then_en") {
+    const b = splitMissingBreakdown.value;
+    return b.cover + b.zh + b.en;
+  }
+  return allActiveCards.value.filter((c) => cardProgressState(c) === "pending").length;
+});
+
+const stageStatusTooltip = computed(() => {
+  const base = workbenchStage.value.statusTooltip;
+  if (readingLayout.value !== "zh_then_en" || workbenchStage.value.key !== "missing") {
+    return base;
+  }
+  const b = splitMissingBreakdown.value;
+  const parts: string[] = [];
+  if (b.cover > 0) parts.push(`封面 ${b.cover}`);
+  if (b.zh > 0) parts.push(`中文图 ${b.zh}`);
+  if (b.en > 0) parts.push(`英文图 ${b.en}`);
+  return parts.length ? `${base}（${parts.join(" · ")}）` : base;
+});
 
 const missingOriginalCount = computed(() => {
   const nodes = (article.value?.document as { content?: Record<string, unknown>[] } | undefined)?.content || [];
@@ -364,7 +493,16 @@ const missingOriginalCount = computed(() => {
   for (const n of nodes) {
     if (n.type === "originalImage") {
       const attrs = (n.attrs || {}) as Record<string, unknown>;
-      if (!attrs.assetId || attrs.missing === true) count += 1;
+      if (!attrs.assetId || attrs.missing === true) {
+        count += 1;
+      } else if (readingLayout.value === "zh_then_en") {
+        const policy = String(attrs.enPolicy || "pending");
+        const resolved =
+          (policy === "en_screenshot" && Boolean(attrs.enAssetId)) ||
+          policy === "neutral_reuse" ||
+          (policy === "en_steps" && Boolean(String(attrs.enSteps || "").trim()));
+        if (!resolved) count += 1;
+      }
     }
   }
   return count;
@@ -375,18 +513,26 @@ const cardNavTone = computed<"generating" | "failed" | "pending-adopt" | "stale"
   if (cardNavFailedCount.value > 0) return "failed";
   if (cardNavPendingAdoptCount.value > 0) return "pending-adopt";
   if (cardNavStaleCount.value > 0) return "stale";
-  if (allActiveCards.value.length > 0 && coverReadyCount.value + bodyReadyCount.value === allActiveCards.value.length) {
+  if (totalVisualSlots.value > 0 && coverReadyCount.value + bodyReadyCount.value === totalVisualSlots.value) {
     return "adopted";
   }
   return "idle";
 });
 
-const activeImageGenCount = computed(
-  () =>
-    allActiveCards.value.filter(
-      (c) => c.latestGeneration?.status === "queued" || c.latestGeneration?.status === "running",
-    ).length,
-);
+const activeImageGenCount = computed(() => {
+  let count = 0;
+  for (const c of allActiveCards.value) {
+    const st = c.latestGeneration?.status;
+    if (st === "queued" || st === "running") count += 1;
+    if (!c.isCover) {
+      for (const lang of ["zh", "en"] as const) {
+        const vst = c.variants?.[lang]?.latestGeneration?.status;
+        if (vst === "queued" || vst === "running") count += 1;
+      }
+    }
+  }
+  return count;
+});
 
 const eligibleBatchGenCount = computed(
   () =>
@@ -434,10 +580,18 @@ const isCoverReadyClean = computed(
     !isCoverErrorState.value,
 );
 
+const coverPromptState = computed<"prompt-queued" | "prompt-writing" | null>(() => {
+  if (!isAiRunning.value || !coverCard.value || showAgentOverlay.value) return null;
+  const meta = jobStatus.value?.cards?.[coverCard.value.id];
+  if (!meta || meta.status !== "pending") return null;
+  return meta.startedAt ? "prompt-writing" : "prompt-queued";
+});
+
 const coverStatusText = computed(() => {
-  if (isCoverGenerating.value) return "撰写中…";
-  if (isCoverSuggesting.value) return "调整方案中…";
-  if (isCoverImageGenerating.value) return "生图中…";
+  if (coverPromptState.value === "prompt-writing") return "写提示词中";
+  if (coverPromptState.value === "prompt-queued") return "等待写提示词";
+  if (isCoverSuggesting.value) return "改图中";
+  if (isCoverImageGenerating.value) return "生图中";
   if (coverHasPendingCandidate.value) return "新图待采用";
   if (isCoverSuggestError.value) return "改图失败";
   if (coverImageGenFailed.value) return "生图失败";
@@ -524,7 +678,7 @@ const workbenchStage = computed(() => {
     hasLayout: hasAiLayout.value,
     coverReady: coverReadyCount.value,
     bodyReady: bodyReadyCount.value,
-    bodyTotal: bodyCards.value.length,
+    bodyTotal: bodyTotalSlots.value,
     pendingAdoptCount: cardNavPendingAdoptCount.value,
     generatingCount: cardNavGeneratingCount.value,
     failedCount: cardNavFailedCount.value,
@@ -642,13 +796,52 @@ function handleRestoredInDrawer(a: ArticleDetail) {
   }
 }
 
-function handlePreflightOpenDraw(card: CardItem) {
+function handlePreflightOpenDraw(card: CardItem, imageLanguage?: ImageLanguage) {
   returnToPreflight.value = true;
   showPreflight.value = false;
+  drawImageLanguage.value =
+    card.isCover || readingLayout.value !== "zh_then_en" ? "bilingual" : imageLanguage || "zh";
   drawCardId.value = card.id;
 }
 
-function handlePreflightFocusEditor(target: "title" | "body") {
+function locateOriginalImageNode(nodeId: string, issueKind?: string) {
+  showPreflight.value = false;
+  if (isSplitLayout.value) {
+    if (issueKind === "table_en") {
+      jumpToTarget("en", "table", nodeId);
+      return;
+    }
+    if (issueKind === "list_en") {
+      jumpToTarget("en", "list", nodeId);
+      return;
+    }
+    if (issueKind === "original_image_en" || issueKind === "original_image_caption_en") {
+      jumpToTarget("en", "orig", nodeId);
+      return;
+    }
+    if (issueKind === "original_image") {
+      jumpToTarget("zh", "orig", nodeId);
+      return;
+    }
+  }
+  if (previewExpanded.value) {
+    togglePreviewExpanded(false);
+  }
+  mobileTab.value = "edit";
+  void nextTick(() => {
+    const el =
+      document.getElementById(`en-orig-${nodeId}`) ||
+      document.getElementById(`en-table-${nodeId}`) ||
+      document.getElementById(`en-list-${nodeId}`) ||
+      document.getElementById(`orig-img-${nodeId}`) ||
+      document.getElementById(`node-${nodeId}`);
+    if (el) {
+      el.scrollIntoView({ behavior: scrollBehaviorPref(), block: "center" });
+    }
+  });
+}
+
+function handlePreflightFocusEditor(target: "title" | "titleEn" | "body", nodeId?: string) {
   showPreflight.value = false;
   if (previewExpanded.value) {
     togglePreviewExpanded(false);
@@ -656,7 +849,19 @@ function handlePreflightFocusEditor(target: "title" | "body") {
   mobileTab.value = "edit";
   void nextTick(() => {
     if (target === "title") {
+      titleInputRef.value?.scrollIntoView({ behavior: scrollBehaviorPref(), block: "center" });
       titleInputRef.value?.focus();
+    } else if (target === "titleEn") {
+      titleEnInputRef.value?.scrollIntoView({ behavior: scrollBehaviorPref(), block: "center" });
+      titleEnInputRef.value?.focus();
+    } else if (isSplitLayout.value && nodeId) {
+      const blk = splitEnBlocks.value.find((b) => (b.kind === "pair" || b.kind === "heading") && b.id === nodeId);
+      if (blk && (blk.kind === "pair" || blk.kind === "heading")) {
+        jumpToTarget("en", blk.kind, nodeId, { activateEn: true });
+        return;
+      }
+      const enDiv = document.getElementById("split-en-section");
+      enDiv?.scrollIntoView({ behavior: scrollBehaviorPref(), block: "start" });
     } else {
       editor.value?.commands.focus("start");
     }
@@ -984,8 +1189,8 @@ function syncRemoteArticleInPoll(
       if (!hasReachedTargetRev) {
         return "deferred";
       }
-      if (editor.value?.view.composing || saveStatus.value !== "saved") {
-        // 输入法组词、脏文档或保存中绝不当作同步成功
+      if (isAnyEditorBusyOrComposing() || saveStatus.value !== "saved" || localChangeSeq > savedChangeSeq) {
+        // 输入法组词、活动块草稿、脏文档或保存中绝不当作同步成功
         return "deferred";
       }
       applyArticleState(latest, true);
@@ -1000,7 +1205,12 @@ function syncRemoteArticleInPoll(
     }
 
     // 第一阶段整理翻译期间的只读同步
-    if (saveStatus.value === "saved" && !editor.value?.view.composing && (slotsOutOfSync || latest.revision > article.value.revision)) {
+    if (
+      saveStatus.value === "saved" &&
+      localChangeSeq <= savedChangeSeq &&
+      !isAnyEditorBusyOrComposing() &&
+      (slotsOutOfSync || latest.revision > article.value.revision)
+    ) {
       applyArticleState(latest, true);
       return "applied";
     }
@@ -1166,7 +1376,8 @@ async function refreshJobStatus() {
 
 async function startAiAutoLayout() {
   if (!article.value || startingAi.value || isAiRunning.value) return;
-  if (saveStatus.value === "saving") await flushSave();
+  const savedOk = await flushAllPendingBeforeAction("启动 AI 排版前");
+  if (!savedOk) return;
   startingAi.value = true;
   const clickStartMs = Date.now();
   showDoneSummary.value = false;
@@ -1201,7 +1412,8 @@ async function rerunAiLayoutFromRaw() {
     "将先自动保存当前版本到恢复点，再回到首次导入原稿重新执行中英排版与配图规划（当前配图槽位会重置，可随时在「恢复稿件」找回）。确定继续吗？",
   );
   if (!ok) return;
-  if (saveStatus.value === "saving") await flushSave();
+  const savedOk = await flushAllPendingBeforeAction("恢复原稿并重排前");
+  if (!savedOk) return;
   startingAi.value = true;
   try {
     const restored = await api.restoreArticle(article.value.id, article.value.revision, "raw_input");
@@ -1257,14 +1469,31 @@ async function dismissProseNote(nodeIds: string[]) {
 const editor = useEditor({
   extensions: buildWorkbenchExtensions({
     initialMode: "zh",
+    initialSplitForceHideEn: false,
     isRemoteSync: () => applyingRemoteDoc,
     onTogglePairEn: (pairId) => togglePairEn(pairId),
+    onJumpToEnBlock: (blockId, blockType) =>
+      jumpToTarget("en", blockType === "bilingualHeading" ? "heading" : "pair", blockId),
     onGuardBlocked: (msg) => ui.showToast(msg),
   }),
   content: { type: "doc", content: [] },
+  onFocus: () => {
+    if (activeEnBlockId.value) {
+      closeMainHistoryGroup(editor.value);
+      activeEnBlockId.value = null;
+    }
+  },
+  onTransaction: ({ transaction }) => {
+    if (transaction.getMeta("splitWithEnNotice")) {
+      ui.showToast("已拆段：原英文保留在首段，请在下方英文区核对并补充新段译文");
+    }
+    if (transaction.docChanged) {
+      docVersion.value += 1;
+    }
+  },
   onUpdate: () => {
     if (applyingRemoteDoc || showAgentOverlay.value) return;
-    scheduleSave();
+    markLocalDirtyAndScheduleSave();
   },
 });
 
@@ -1294,18 +1523,31 @@ async function refreshPreview() {
   }
 }
 
+function captureBaselineSnapshot(art: ArticleDetail, docOverride?: Record<string, unknown>): ArticleSnapshotForMerge {
+  return {
+    title: art.title,
+    titleEn: art.titleEn,
+    author: art.author,
+    document: JSON.parse(JSON.stringify(docOverride ?? art.document)) as Record<string, unknown>,
+  };
+}
+
 function applyArticleState(next: ArticleDetail, syncEditorContent = true) {
   article.value = next;
   titleInput.value = next.title;
   titleEnInput.value = next.titleEn;
   authorInput.value = next.author;
   conflictMessage.value = "";
+  pendingMergedRemote.value = null;
+  savedChangeSeq = localChangeSeq;
   saveStatus.value = "saved";
+  lastSyncedSnapshot = captureBaselineSnapshot(next);
   pruneExpandedPairIds(next.document);
   if (syncEditorContent && editor.value) {
     applyingRemoteDoc = true;
-    editor.value.commands.setContent(next.document, false);
+    replaceMainDocWithoutHistory(editor.value, next.document);
     applyingRemoteDoc = false;
+    docVersion.value += 1;
     syncViewPluginState();
   }
   nextTick(() => syncTitleHeights());
@@ -1315,12 +1557,19 @@ function applyArticleState(next: ArticleDetail, syncEditorContent = true) {
 async function loadArticle() {
   const id = String(route.params.id || "");
   if (!id) return;
+  if (loadedArticleId && loadedArticleId !== id && article.value && article.value.id === loadedArticleId) {
+    await flushAllPendingBeforeAction("切换稿件前", true);
+  }
   const seq = ++loadRequestSeq;
   pollRequestSeq += 1;
   if (loadedArticleId !== id) {
     loadedArticleId = id;
+    activeEnBlockId.value = null;
+    enSubComposing.value = false;
+    dirtyBlockDrafts.value = new Set();
+    pendingMergedRemote.value = null;
     expandedPairIds.value = new Set();
-    editorViewMode.value = readArticleViewMode(id);
+    editorViewMode.value = "zh";
     appliedLayoutByJob.value = {};
     unlockToastedJobId.value = null;
     stage2CardsExpanded.value = false;
@@ -1329,6 +1578,9 @@ async function loadArticle() {
     previewExpanded.value = false;
     previewData.value = null;
     previewError.value = "";
+    localChangeSeq = 0;
+    savedChangeSeq = 0;
+    lastSyncedSnapshot = null;
   }
   stopJobPolling();
   stopImageGenPolling();
@@ -1344,6 +1596,8 @@ async function loadArticle() {
   try {
     const data = await api.getArticle(id);
     if (seq !== loadRequestSeq || String(route.params.id || "") !== id) return;
+    // 仅历史 paired 稿读取会话编辑视图偏好；zh_then_en 强制锁定上半区中文、下半区英文
+    editorViewMode.value = data.readingLayout === "paired" ? readArticleViewMode(id) : "zh";
     try {
       window.localStorage.setItem(LAST_OPENED_ARTICLE_KEY, data.id);
     } catch {
@@ -1377,8 +1631,9 @@ async function loadArticle() {
     if (seq !== loadRequestSeq || String(route.params.id || "") !== id) return;
     if (editor.value && article.value) {
       applyingRemoteDoc = true;
-      editor.value.commands.setContent(article.value.document, false);
+      replaceMainDocWithoutHistory(editor.value, article.value.document);
       applyingRemoteDoc = false;
+      docVersion.value += 1;
       syncViewPluginState();
     }
     syncTitleHeights();
@@ -1431,20 +1686,68 @@ function cardLabel(card: CardItem): string {
 }
 
 function cardProgressState(c: CardItem): CardProgressState {
+  const activeJs =
+    jobStatus.value &&
+    !jobStatus.value.invalidated &&
+    (jobStatus.value.status === "queued" || jobStatus.value.status === "running")
+      ? jobStatus.value
+      : null;
+  const jobCardMeta =
+    jobStatus.value && !jobStatus.value.invalidated ? jobStatus.value.cards?.[c.id] || null : null;
+
+  // Stage 3 写提示词独立状态（与真实生图严格区分，任务结束/失效后绝不残留）
+  if (activeJs && jobCardMeta?.status === "pending") {
+    return jobCardMeta.startedAt ? "prompt-writing" : "prompt-queued";
+  }
+
+  if (!c.isCover && readingLayout.value === "zh_then_en") {
+    const isSplitPromptReady =
+      c.splitPromptStatus?.status === "ready" ||
+      Boolean(
+        c.variants?.zh?.prompt?.trim() &&
+          c.variants?.en?.prompt?.trim() &&
+          !c.splitPromptStatus?.needsRepair,
+      );
+    const langs = (["zh", "en"] as const).map((l) => {
+      const v = c.variants?.[l];
+      const vg = v?.latestGeneration;
+      const sg = suggestStore.getEntry(c.id, l);
+      if (sg?.status === "revising" || vg?.status === "queued" || vg?.status === "running") return "generating" as const;
+      if (vg?.isPendingAdopt && vg?.asset) return "pending-adopt" as const;
+      if (v?.state === "failed" || vg?.status === "failed" || sg?.status === "error") return "failed" as const;
+      if (v?.state === "stale") return "stale" as const;
+      if (v?.state === "adopted" && v?.imageUrl) return "adopted" as const;
+      return "pending" as const;
+    });
+    if (langs.includes("generating")) return "generating";
+    if (langs.includes("pending-adopt")) return "pending-adopt";
+    if (langs.includes("failed") || (jobCardMeta?.status === "failed" && !isSplitPromptReady)) return "failed";
+    if (langs.includes("stale")) return "stale";
+    if (langs.every((s) => s === "adopted")) return "adopted";
+    return "pending";
+  }
   const g = c.latestGeneration;
   const s = suggestStore.getEntry(c.id);
+  const hasJobPromptFailed = jobCardMeta?.status === "failed" && !c.prompt?.trim();
   if (s?.status === "revising" || g?.status === "queued" || g?.status === "running") return "generating";
   if (g?.isPendingAdopt && g?.asset) return "pending-adopt";
-  if (c.state === "failed" || g?.status === "failed" || s?.status === "error") return "failed";
+  if (c.state === "failed" || g?.status === "failed" || s?.status === "error" || hasJobPromptFailed) return "failed";
   if (c.state === "stale") return "stale";
   if (c.state === "adopted" && c.imageUrl) return "adopted";
   return "pending";
 }
 
 function cardProgressLabel(c: CardItem): string {
-  const s = suggestStore.getEntry(c.id);
-  if (s?.status === "revising") return "改图中";
   const st = cardProgressState(c);
+  if (st === "prompt-writing") return "写提示词中";
+  if (st === "prompt-queued") return "等待写提示词";
+  if (!c.isCover && readingLayout.value === "zh_then_en") {
+    if (suggestStore.getEntry(c.id, "zh")?.status === "revising" || suggestStore.getEntry(c.id, "en")?.status === "revising") {
+      return "改图中";
+    }
+  } else if (suggestStore.getEntry(c.id)?.status === "revising") {
+    return "改图中";
+  }
   if (st === "generating") return "生图中";
   if (st === "pending-adopt") return "待核对";
   if (st === "stale") return "待核对变更";
@@ -1455,37 +1758,74 @@ function cardProgressLabel(c: CardItem): string {
 
 function jumpToCard(c: CardItem) {
   cardNavOpen.value = false;
-  locateInEditor(c.id, false);
-  locateInPreview(c.id);
+  const targetLang: ImageLanguage = !c.isCover && readingLayout.value === "zh_then_en" ? "zh" : "bilingual";
+  locateInEditor(c.id, false, targetLang);
+  locateInPreview(c.id, targetLang);
+  drawImageLanguage.value = targetLang;
   drawCardId.value = c.id;
 }
 
 function patchCardGenerations(items: CardImageGeneration[]) {
   if (!article.value || !items.length) return;
-  const byCard = new Map(items.map((it) => [it.cardId, it]));
+  const byKey = new Map(items.map((it) => [`${it.cardId}:${it.imageLanguage || "bilingual"}`, it]));
   let changed = false;
   let previewNeedsRefresh = false;
   const nextCards = article.value.cards.map((c) => {
-    const incoming = byCard.get(c.id);
-    if (!incoming) return c;
-    const prev = c.latestGeneration;
-    const prevStatus = prev?.status;
-    if (
-      prevStatus !== incoming.status ||
-      prev?.assetId !== incoming.assetId ||
-      prev?.isPendingAdopt !== incoming.isPendingAdopt
-    ) {
-      previewNeedsRefresh = true;
+    let updatedCard = c;
+    const biIncoming = byKey.get(`${c.id}:bilingual`);
+    if (biIncoming) {
+      const prev = c.latestGeneration;
+      const prevStatus = prev?.status;
+      if (
+        prevStatus !== biIncoming.status ||
+        prev?.assetId !== biIncoming.assetId ||
+        prev?.isPendingAdopt !== biIncoming.isPendingAdopt
+      ) {
+        previewNeedsRefresh = true;
+      }
+      if (prevStatus === "queued" || prevStatus === "running") {
+        if (biIncoming.status === "completed") {
+          ui.showToast(`${cardLabel(c)} AI 生图完成，可在预览或槽位核对采用`);
+        } else if (biIncoming.status === "failed") {
+          ui.showToast(`${cardLabel(c)} AI 生图失败，可重试或改用手动上传`);
+        }
+      }
+      changed = true;
+      updatedCard = { ...updatedCard, latestGeneration: biIncoming };
     }
-    if (prevStatus === "queued" || prevStatus === "running") {
-      if (incoming.status === "completed") {
-        ui.showToast(`${cardLabel(c)} AI 生图完成，可在预览或槽位核对采用`);
-      } else if (incoming.status === "failed") {
-        ui.showToast(`${cardLabel(c)} AI 生图失败，可重试或改用手动上传`);
+    if (!c.isCover && updatedCard.variants) {
+      const nextVariants = { ...updatedCard.variants };
+      let variantChanged = false;
+      for (const lang of ["zh", "en"] as const) {
+        const inc = byKey.get(`${c.id}:${lang}`);
+        const curVar = nextVariants[lang];
+        if (!inc || !curVar) continue;
+        const prev = curVar.latestGeneration;
+        const prevStatus = prev?.status;
+        if (
+          prevStatus !== inc.status ||
+          prev?.assetId !== inc.assetId ||
+          prev?.isPendingAdopt !== inc.isPendingAdopt
+        ) {
+          previewNeedsRefresh = true;
+        }
+        if (prevStatus === "queued" || prevStatus === "running") {
+          const langTag = lang === "zh" ? "中文版" : "英文版";
+          if (inc.status === "completed") {
+            ui.showToast(`${cardLabel(c)}（${langTag}）AI 生图完成，可核对采用`);
+          } else if (inc.status === "failed") {
+            ui.showToast(`${cardLabel(c)}（${langTag}）AI 生图失败，可重试或上传`);
+          }
+        }
+        nextVariants[lang] = { ...curVar, latestGeneration: inc };
+        variantChanged = true;
+        changed = true;
+      }
+      if (variantChanged) {
+        updatedCard = { ...updatedCard, variants: nextVariants };
       }
     }
-    changed = true;
-    return { ...c, latestGeneration: incoming };
+    return updatedCard;
   });
   if (changed) {
     article.value = { ...article.value, cards: nextCards };
@@ -1517,19 +1857,27 @@ function ensureImageGenPolling() {
   }
 }
 
-async function triggerCardImageGen(card: CardItem, promptOverride?: string) {
+async function triggerCardImageGen(card: CardItem, promptOverride?: string, imageLanguage?: ImageLanguage) {
   if (!ui.auth.aiImageConfigured) {
     ui.showToast("服务端尚未配置 AI 生图模型，请使用手动上传");
     return;
   }
-  const effectivePrompt = (promptOverride ?? card.prompt ?? "").trim();
+  const targetLang: ImageLanguage =
+    card.isCover || readingLayout.value !== "zh_then_en" ? "bilingual" : imageLanguage || "zh";
+  const basePrompt =
+    targetLang === "zh"
+      ? card.variants?.zh?.prompt || ""
+      : targetLang === "en"
+        ? card.variants?.en?.prompt || ""
+        : card.prompt || "";
+  const effectivePrompt = (promptOverride ?? basePrompt).trim();
   const jmeta = jobStatus.value && !jobStatus.value.invalidated ? jobStatus.value.cards?.[card.id] : undefined;
-  if (!effectivePrompt || (jmeta && jmeta.status !== "done")) {
+  if (!effectivePrompt || (targetLang === "bilingual" && jmeta && jmeta.status !== "done")) {
     ui.showToast("该卡提示词尚未就绪，暂不能发起生图");
     return;
   }
   try {
-    const gen = await api.generateCardImage(card.id, promptOverride);
+    const gen = await api.generateCardImage(card.id, promptOverride, targetLang);
     patchCardGenerations([gen]);
     ui.showToast(`已启动「${cardLabel(card)}」AI 生图，请稍候…`);
     ensureImageGenPolling();
@@ -1576,136 +1924,979 @@ async function triggerBatchImageGen() {
   }
 }
 
-function scheduleSave() {
-  window.clearTimeout(saveTimer);
-  saveStatus.value = "saving";
-  saveTimer = window.setTimeout(flushSave, 650);
+// ---------------------------------------------------------------------------
+// M2 分区双图准备、分轨批量生图与表格/列表英文补译
+// ---------------------------------------------------------------------------
+
+const preparingSplitPrompts = ref(false);
+const batchGeneratingSplitLang = ref<SplitImageLanguage | null>(null);
+const pendingSplitBatchOp = ref<Record<SplitImageLanguage, { signature: string; operationId: string } | null>>({
+  zh: null,
+  en: null,
+});
+
+const bodyActiveCards = computed(() => allActiveCards.value.filter((c) => !c.isCover));
+
+function cardHasValidManifest(c: CardItem): boolean {
+  if (c.splitPromptStatus) {
+    return c.splitPromptStatus.status === "ready";
+  }
+  const fm = c.factManifest as Record<string, unknown> | undefined;
+  const bp = fm?.blueprint as Record<string, unknown> | undefined;
+  return Boolean(bp && Array.isArray(bp.facts) && bp.facts.length > 0);
 }
 
-function mergeLocalEditsIntoLatest(
-  baseDoc: Record<string, unknown>,
-  localDoc: Record<string, unknown>,
-  latestDoc: Record<string, unknown>,
-): Record<string, unknown> {
-  const baseNodes = ((baseDoc.content as Record<string, unknown>[]) || []);
-  const localNodes = ((localDoc.content as Record<string, unknown>[]) || []);
-  const latestNodes = JSON.parse(JSON.stringify((latestDoc.content as Record<string, unknown>[]) || [])) as Record<
-    string,
-    unknown
-  >[];
-
-  const keyOf = (n: Record<string, unknown>): string => {
-    const a = (n.attrs || {}) as Record<string, unknown>;
-    return String(a.pairId || a.id || "");
-  };
-  const baseById = new Map(baseNodes.map((n) => [keyOf(n), JSON.stringify(n.content || [])]));
-  const editedById = new Map<string, Record<string, unknown>>();
-
-  for (const ln of localNodes) {
-    const k = keyOf(ln);
-    if (!k) continue;
-    if (baseById.get(k) !== JSON.stringify(ln.content || [])) {
-      const cloned = JSON.parse(JSON.stringify(ln)) as Record<string, unknown>;
-      cloned.attrs = { ...((cloned.attrs || {}) as Record<string, unknown>), userEdited: true };
-      editedById.set(k, cloned);
-    }
-  }
-
-  for (let i = 0; i < latestNodes.length; i++) {
-    const k = keyOf(latestNodes[i]);
-    if (k && editedById.has(k)) {
-      latestNodes[i] = editedById.get(k)!;
-    }
-  }
-  return { type: "doc", content: latestNodes };
-}
-
-async function flushSave() {
-  if (!article.value || !editor.value) return;
-  window.clearTimeout(saveTimer);
-  saveStatus.value = "saving";
-  const baseDoc = article.value.document;
-  const normalizedDoc = normalizeDocBeforeSave(editor.value.getJSON() as Record<string, unknown>);
-  try {
-    const updated = await api.updateArticle(article.value.id, {
-      revision: article.value.revision,
-      title: titleInput.value,
-      titleEn: titleEnInput.value,
-      author: authorInput.value,
-      document: normalizedDoc,
-    });
-    // 仅更新 revision 和服务端元数据，不重置编辑器光标
-    article.value = {
-      ...updated,
-      document: normalizedDoc,
-    };
-    saveStatus.value = "saved";
-    conflictMessage.value = "";
-    refreshPreview();
-  } catch (e) {
-    if (
-      e instanceof ApiError &&
-      e.status === 409 &&
-      jobStatus.value &&
-      (jobStatus.value.status === "queued" || jobStatus.value.status === "running")
-    ) {
-      // 后台 AI 任务刚刚推进了一章：按节点合并作者已改段落到最新稿，不产生假冲突
-      try {
-        const latest = await api.getArticle(article.value.id);
-        const merged = mergeLocalEditsIntoLatest(baseDoc, normalizedDoc, latest.document);
-        const savedMerged = await api.updateArticle(article.value.id, {
-          revision: latest.revision,
-          title: titleInput.value,
-          titleEn: titleEnInput.value,
-          author: authorInput.value,
-          document: merged,
-        });
-        article.value = { ...savedMerged, document: merged };
-        saveStatus.value = "saved";
-        conflictMessage.value = "";
-        refreshPreview();
-        return;
-      } catch {
-        // 若二次合并仍冲突，降级为标准冲突提示
-      }
-    }
-    if (e instanceof ApiError && e.status === 409) {
-      saveStatus.value = "conflict";
-      conflictMessage.value = e.message;
-      ui.showToast("检测到跨窗口版本冲突，已保留本地未保存内容");
-    } else {
-      saveStatus.value = "error";
-      ui.showToast(e instanceof ApiError ? e.message : "保存失败");
-    }
-  }
-}
-
-async function handleReviseCard(card: CardItem, feedback: string) {
-  if (!article.value) return;
-  await suggestStore.reviseAndGenerate({
-    articleId: article.value.id,
-    cardId: card.id,
-    label: cardLabel(card),
-    feedback,
-    getRevision: () => article.value?.revision ?? 0,
-    onArticleUpdated: (updated) => applyArticleState(updated, false),
-    onTriggerGenerate: (nextCard, prompt) => triggerCardImageGen(nextCard, prompt),
+function getSplitBatchEligibleCards(lang: SplitImageLanguage): CardItem[] {
+  return bodyActiveCards.value.filter((c) => {
+    if (!cardHasValidManifest(c)) return false;
+    const v = c.variants?.[lang];
+    if (!v || !String(v.prompt || "").trim()) return false;
+    const sharedPv = c.sharedPlanVersion || 1;
+    if ((v.sharedPlanVersion || 0) !== sharedPv) return false;
+    if (v.state === "adopted" && v.assetId) return false;
+    const g = v.latestGeneration;
+    if (g && (g.status === "queued" || g.status === "running" || g.isPendingAdopt)) return false;
+    return true;
   });
 }
 
-function openDrawerForCard(card: CardItem) {
-  drawCardId.value = card.id;
-  locateInPreview(card.id);
+const eligibleSplitZhCards = computed(() => getSplitBatchEligibleCards("zh"));
+const eligibleSplitEnCards = computed(() => getSplitBatchEligibleCards("en"));
+
+// 由服务端权威 splitPromptStatus 驱动待修复列表（仅缺变体/缺有效提示词/共享蓝图过期；局部改图 stale 不重做两轨）
+const splitRepairableCards = computed(() =>
+  bodyActiveCards.value.filter((c) => {
+    if (c.splitPromptStatus) {
+      return c.splitPromptStatus.needsRepair;
+    }
+    if (!cardHasValidManifest(c)) return true;
+    const sharedPv = c.sharedPlanVersion || 1;
+    const zhOk = Boolean(c.variants?.zh?.prompt?.trim() && (c.variants.zh.sharedPlanVersion || 0) === sharedPv);
+    const enOk = Boolean(c.variants?.en?.prompt?.trim() && (c.variants.en.sharedPlanVersion || 0) === sharedPv);
+    return !(zhOk && enOk);
+  }),
+);
+
+const splitManualConflictCards = computed(() =>
+  bodyActiveCards.value.filter((c) => Boolean(c.splitPromptStatus?.manualConflict)),
+);
+
+function genSplitOperationId(lang: SplitImageLanguage): string {
+  const rnd =
+    typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+      ? crypto.randomUUID().replaceAll("-", "").slice(0, 12)
+      : `${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
+  return `batch-${lang}-${rnd}`;
 }
 
-function locateInPreview(cardId: string) {
-  const el = document.querySelector(`[data-preview-card-id="${cardId}"]`);
-  if (el) {
-    el.scrollIntoView({ behavior: "smooth", block: "center" });
+async function triggerRepairSplitPrompts() {
+  if (!article.value || preparingSplitPrompts.value || isAiRunning.value) return;
+  const targetCards = splitRepairableCards.value;
+  if (!targetCards.length) {
+    ui.showToast("当前所有正文卡的分图提示词均已就绪");
+    return;
+  }
+  if (!ui.auth.aiConfigured) {
+    ui.showToast("请先在后台管理中配置文本 AI 模型后再修复分图提示词");
+    return;
+  }
+  const savedOk = await flushAllPendingBeforeAction("修复分图提示词前");
+  if (!savedOk || !article.value) return;
+  preparingSplitPrompts.value = true;
+  try {
+    const res = await api.prepareSplitPrompts(
+      article.value.id,
+      article.value.revision,
+      targetCards.map((c) => c.id),
+    );
+    const refreshed = await api.getArticle(article.value.id);
+    applyArticleState(refreshed, false);
+    // 清理对应卡片在旧 partial_failed jobStatus.cards 中残留的失败 meta，避免修复后仍显示旧失败徽标
+    if (jobStatus.value && jobStatus.value.articleId === refreshed.id && jobStatus.value.cards) {
+      const nextJobCards = { ...jobStatus.value.cards };
+      let jobCardsChanged = false;
+      for (const it of res.items) {
+        if ((it.status === "prepared" || it.status === "unchanged") && nextJobCards[it.cardId]?.status === "failed") {
+          nextJobCards[it.cardId] = { ...nextJobCards[it.cardId], status: "done", error: "" };
+          jobCardsChanged = true;
+        }
+      }
+      if (jobCardsChanged) {
+        const activeEntries = Object.values(nextJobCards).filter((m) => m.status !== "removed");
+        const nextPromptsDone = activeEntries.filter((m) => m.status === "done").length;
+        jobStatus.value = {
+          ...jobStatus.value,
+          cards: nextJobCards,
+          promptsDone: nextPromptsDone,
+        };
+      }
+    }
+    const preparedCount = res.items.filter((it) => it.status === "prepared").length;
+    const unchangedCount = res.items.filter((it) => it.status === "unchanged").length;
+    if (preparedCount > 0) {
+      ui.showToast(`已修复 ${preparedCount} 张卡的中英分图提示词（0 次付费生图）`);
+    } else {
+      ui.showToast(`全部 ${unchangedCount} 张卡片的分图提示词均已就绪`);
+    }
+  } catch (e) {
+    ui.showToast(e instanceof ApiError ? e.message : "修复分图提示词失败");
+  } finally {
+    preparingSplitPrompts.value = false;
   }
 }
 
-function locateInEditor(cardId: string, openDrawer = true) {
+async function triggerSplitBatchGenerate(lang: SplitImageLanguage) {
+  if (!article.value || batchGeneratingSplitLang.value) return;
+  if (!ui.auth.aiImageConfigured) {
+    ui.showToast("请先在后台管理中配置 AI 生图模型后再发起批量生图");
+    return;
+  }
+  const targets = lang === "zh" ? eligibleSplitZhCards.value : eligibleSplitEnCards.value;
+  if (!targets.length) {
+    return;
+  }
+  const langLabel = lang === "zh" ? "中文图 (ZH)" : "英文图 (EN)";
+  const numsText = targets.map((c) => `图 ${String(c.cardNumber).padStart(2, "0")}`).join("、");
+  const confirmed = window.confirm(
+    `确认发起「批量生成${langLabel}」吗？\n\n本次预计调用付费生图：${targets.length} 张\n目标卡片：${numsText}\n\n（已采用、在途及待核对候选卡片会自动跳过，生成结果需人工核对后采用）`,
+  );
+  if (!confirmed) return;
+
+  const savedOk = await flushAllPendingBeforeAction(`发起批量生成${langLabel}前`);
+  if (!savedOk || !article.value) return;
+  batchGeneratingSplitLang.value = lang;
+  const cardIds = targets.map((c) => c.id);
+  const signature = `${article.value.id}:${article.value.revision}:${lang}:${cardIds.join(",")}`;
+  const existingPending = pendingSplitBatchOp.value[lang];
+  const opId =
+    existingPending && existingPending.signature === signature
+      ? existingPending.operationId
+      : genSplitOperationId(lang);
+  pendingSplitBatchOp.value[lang] = { signature, operationId: opId };
+  try {
+    const res = await api.batchGenerateImages(article.value.id, {
+      revision: article.value.revision,
+      operationId: opId,
+      imageLanguage: lang,
+      cardIds,
+    });
+    pendingSplitBatchOp.value[lang] = null;
+    const gens = await api.listArticleImageGenerations(article.value.id);
+    patchCardGenerations(gens.items);
+    if (res.queued.length > 0) {
+      ui.showToast(
+        `已启动 ${res.queued.length} 张${langLabel}生图任务${res.skipped.length ? `（自动跳过 ${res.skipped.length} 张）` : ""}`,
+      );
+      ensureImageGenPolling();
+    } else {
+      ui.showToast(`本次无可新入队的${langLabel}任务（跳过 ${res.skipped.length} 张）`);
+    }
+  } catch (e) {
+    if (e instanceof ApiError && e.status >= 400 && e.status < 500) {
+      pendingSplitBatchOp.value[lang] = null;
+    }
+    ui.showToast(e instanceof ApiError ? e.message : `批量生成${langLabel}失败`);
+  } finally {
+    batchGeneratingSplitLang.value = null;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 方式 A：下半区英文投影、子视图桥接、跨区互跳与串行保存队列
+// ---------------------------------------------------------------------------
+
+type SplitEnBlock =
+  | {
+      kind: "heading";
+      key: string;
+      id: string;
+      level: number;
+      enNodeJson: Record<string, unknown>;
+      enContentSig: string;
+    }
+  | {
+      kind: "pair";
+      key: string;
+      id: string;
+      tag: string;
+      enNodeJson: Record<string, unknown>;
+      enContentSig: string;
+    }
+  | {
+      kind: "group";
+      key: string;
+      id: string;
+      groupId: string;
+      cards: CardItem[];
+      afterEn: string;
+    }
+  | {
+      kind: "table";
+      key: string;
+      id: string;
+      headers: string[];
+      rows: string[][];
+      headersEn: string[] | null;
+      rowsEn: string[][] | null;
+      enSourceHash: string | null;
+      enNeedsReview: boolean;
+    }
+  | {
+      kind: "list";
+      key: string;
+      id: string;
+      listType: "bulletList" | "orderedList";
+      start: number;
+      zhMatrix: ListSegmentInfo[][];
+      enItems: string[][] | string[] | null;
+      enSourceHash: string | null;
+      enNeedsReview: boolean;
+      complexReason: string;
+    }
+  | {
+      kind: "orig";
+      key: string;
+      id: string;
+      assetId: string | null;
+      enAssetId: string | null;
+      enPolicy: OriginalImageEnPolicy;
+      enSteps: string;
+      captionZh: string;
+      captionEn: string;
+      sourceLanguage: OriginalImageSourceLanguage;
+    }
+  | {
+      kind: "code";
+      key: string;
+      id: string;
+      language: string;
+      codeText: string;
+    }
+  | {
+      kind: "hr";
+      key: string;
+      id: string;
+    };
+
+function inspectListNodeForSplit(node: Record<string, unknown>): {
+  zhMatrix: ListSegmentInfo[][];
+  complexReason: string;
+} {
+  const items = (node.content as Record<string, unknown>[]) || [];
+  let complexReason = "";
+  const zhMatrix: ListSegmentInfo[][] = [];
+  for (const li of items) {
+    const blocks = (li.content as Record<string, unknown>[]) || [];
+    const paraBlocks = blocks.filter((b) => b.type === "paragraph");
+    const hasNested = blocks.some((b) => b.type === "bulletList" || b.type === "orderedList" || b.type !== "paragraph");
+    if (hasNested) {
+      complexReason = "包含嵌套子列表或非段落块";
+    } else if (paraBlocks.length !== 1) {
+      complexReason = "包含多段落列表项";
+    }
+    const row: ListSegmentInfo[] = [];
+    for (const p of paraBlocks) {
+      for (const inl of (p.content as Record<string, unknown>[]) || []) {
+        if (inl.type === "text") {
+          const marks = (inl.marks as Array<{ type: string; attrs?: Record<string, unknown> }>) || [];
+          const linkMark = marks.find((m) => m.type === "link");
+          const codeMark = marks.find((m) => m.type === "code");
+          row.push({
+            text: String(inl.text || ""),
+            isBold: marks.some((m) => m.type === "bold"),
+            isItalic: marks.some((m) => m.type === "italic"),
+            isUnderline: marks.some((m) => m.type === "underline"),
+            isHighlight: marks.some((m) => m.type === "highlight"),
+            isLink: Boolean(linkMark),
+            href: linkMark ? String(linkMark.attrs?.href || "") : undefined,
+            isCode: Boolean(codeMark),
+          });
+        }
+      }
+    }
+    zhMatrix.push(row.length ? row : [{ text: "" }]);
+  }
+  return { zhMatrix, complexReason };
+}
+
+const splitEnBlocks = computed<SplitEnBlock[]>(() => {
+  void docVersion.value;
+  if (!isSplitLayout.value || !article.value) return [];
+  const docJson = editor.value
+    ? (editor.value.getJSON() as { content?: Record<string, unknown>[] })
+    : (article.value.document as { content?: Record<string, unknown>[] });
+  const nodes = docJson?.content || [];
+  const groupById = new Map(article.value.groups.filter((g) => !g.restored).map((g) => [g.id, g]));
+  const cardById = new Map(article.value.cards.map((c) => [c.id, c]));
+
+  const out: SplitEnBlock[] = [];
+  let hrSeq = 0;
+  for (const node of nodes) {
+    const ntype = String(node.type || "");
+    const attrs = (node.attrs || {}) as Record<string, unknown>;
+    if (ntype === "bilingualHeading") {
+      const id = String(attrs.id || "");
+      const ch = (node.content as Record<string, unknown>[]) || [];
+      const enNode = ch.find((c) => c.type === "enHeading") || { type: "enHeading", content: [] };
+      out.push({
+        kind: "heading",
+        key: `h:${id}`,
+        id,
+        level: Number(attrs.level || 2),
+        enNodeJson: enNode,
+        enContentSig: JSON.stringify(enNode.content ?? []),
+      });
+    } else if (ntype === "bilingualPair") {
+      const id = String(attrs.pairId || "");
+      const ch = (node.content as Record<string, unknown>[]) || [];
+      const enNode = ch.find((c) => c.type === "enParagraph") || { type: "enParagraph", content: [] };
+      out.push({
+        kind: "pair",
+        key: `p:${id}`,
+        id,
+        tag: String(attrs.tag || "p"),
+        enNodeJson: enNode,
+        enContentSig: JSON.stringify(enNode.content ?? []),
+      });
+    } else if (ntype === "figureGroupSlot") {
+      const gid = String(attrs.groupId || "");
+      const grp = groupById.get(gid);
+      if (grp) {
+        const cards = grp.cardIds
+          .map((cid) => cardById.get(cid))
+          .filter((c): c is CardItem => Boolean(c));
+        out.push({
+          kind: "group",
+          key: `g:${gid}`,
+          id: gid,
+          groupId: gid,
+          cards,
+          afterEn: grp.afterEn || "",
+        });
+      }
+    } else if (ntype === "protectedTable") {
+      const id = String(attrs.id || "");
+      out.push({
+        kind: "table",
+        key: `t:${id}`,
+        id,
+        headers: ((attrs.headers as string[]) || []).map((x) => String(x ?? "")),
+        rows: ((attrs.rows as string[][]) || []).map((r) => (Array.isArray(r) ? r.map((c) => String(c ?? "")) : [])),
+        headersEn: Array.isArray(attrs.headersEn) ? (attrs.headersEn as unknown[]).map((x) => String(x ?? "")) : null,
+        rowsEn: Array.isArray(attrs.rowsEn)
+          ? (attrs.rowsEn as unknown[][]).map((r) => (Array.isArray(r) ? r.map((x) => String(x ?? "")) : []))
+          : null,
+        enSourceHash: typeof attrs.enSourceHash === "string" ? attrs.enSourceHash : null,
+        enNeedsReview: Boolean(attrs.enNeedsReview),
+      });
+    } else if (ntype === "bulletList" || ntype === "orderedList") {
+      const id = String(attrs.id || "");
+      const { zhMatrix, complexReason } = inspectListNodeForSplit(node);
+      out.push({
+        kind: "list",
+        key: `l:${id}`,
+        id,
+        listType: ntype,
+        start: ntype === "orderedList" ? Number(attrs.start || 1) : 1,
+        zhMatrix,
+        enItems: (attrs.enItems as string[][] | string[] | null | undefined) ?? null,
+        enSourceHash: typeof attrs.enSourceHash === "string" ? attrs.enSourceHash : null,
+        enNeedsReview: Boolean(attrs.enNeedsReview),
+        complexReason,
+      });
+    } else if (ntype === "originalImage") {
+      const id = String(attrs.id || "");
+      const rawPolicy = String(attrs.enPolicy || "pending");
+      const enPolicy: OriginalImageEnPolicy =
+        rawPolicy === "en_screenshot" || rawPolicy === "neutral_reuse" || rawPolicy === "en_steps"
+          ? rawPolicy
+          : "pending";
+      const rawSrcLang = String(attrs.sourceLanguage || "unknown");
+      const sourceLanguage: OriginalImageSourceLanguage =
+        rawSrcLang === "neutral" || rawSrcLang === "zh_ui" ? rawSrcLang : "unknown";
+      out.push({
+        kind: "orig",
+        key: `o:${id}`,
+        id,
+        assetId: (attrs.assetId as string | null) || null,
+        enAssetId: (attrs.enAssetId as string | null) || null,
+        enPolicy,
+        enSteps: String(attrs.enSteps || ""),
+        captionZh: String(attrs.captionZh || attrs.alt || ""),
+        captionEn: String(attrs.captionEn || ""),
+        sourceLanguage,
+      });
+    } else if (ntype === "protectedCodeBlock") {
+      const id = String(attrs.id || "");
+      const ch = (node.content as Record<string, unknown>[]) || [];
+      const codeText = ch.map((c) => String(c.text || "")).join("");
+      out.push({
+        kind: "code",
+        key: `c:${id}`,
+        id,
+        language: String(attrs.language || ""),
+        codeText,
+      });
+    } else if (ntype === "horizontalRule") {
+      hrSeq += 1;
+      out.push({ kind: "hr", key: `hr:${hrSeq}`, id: `hr_${hrSeq}` });
+    }
+  }
+  return out;
+});
+
+const editableEnBlockIds = computed(() =>
+  splitEnBlocks.value.filter((b) => b.kind === "heading" || b.kind === "pair").map((b) => b.id),
+);
+
+function setEnSubRef(blockId: string, inst: unknown) {
+  if (inst) {
+    enSubRefs.set(blockId, inst as InstanceType<typeof SplitEnBlockEditor>);
+  } else {
+    enSubRefs.delete(blockId);
+  }
+}
+
+function activateEnBlock(blockId: string) {
+  if (showAgentOverlay.value) return;
+  if (activeEnBlockId.value !== blockId) {
+    if (activeEnBlockId.value) {
+      enSubRefs.get(activeEnBlockId.value)?.commitAndFlush();
+    }
+    closeMainHistoryGroup(editor.value);
+    activeEnBlockId.value = blockId;
+  }
+}
+
+function deactivateEnBlock(blockId: string) {
+  if (activeEnBlockId.value === blockId) {
+    closeMainHistoryGroup(editor.value);
+    activeEnBlockId.value = null;
+  }
+}
+
+function moveEnBlockFocus(currentId: string, delta: 1 | -1) {
+  const ids = editableEnBlockIds.value;
+  const idx = ids.indexOf(currentId);
+  if (idx < 0) return;
+  const nextId = ids[idx + delta];
+  if (nextId) {
+    activateEnBlock(nextId);
+  }
+}
+
+function isInlineMarkActive(markName: "bold" | "highlight" | "underline" | "code"): boolean {
+  void enSubSelTick.value;
+  if (isSplitLayout.value && activeEnBlockId.value) {
+    const sub = enSubRefs.get(activeEnBlockId.value);
+    if (sub) return sub.isSubMarkActive(markName);
+  }
+  return Boolean(editor.value?.isActive(markName));
+}
+
+function toggleInlineMark(markName: "bold" | "highlight" | "underline" | "code") {
+  if (showAgentOverlay.value) return;
+  if (isSplitLayout.value && activeEnBlockId.value) {
+    const sub = enSubRefs.get(activeEnBlockId.value);
+    if (sub) {
+      sub.toggleSubMark(markName);
+      return;
+    }
+  }
+  if (!editor.value) return;
+  const chain = editor.value.chain().focus();
+  if (markName === "bold") chain.toggleBold().run();
+  else if (markName === "highlight") chain.toggleHighlight().run();
+  else if (markName === "underline") chain.toggleUnderline().run();
+  else if (markName === "code") chain.toggleCode().run();
+}
+
+function triggerUndo() {
+  if (showAgentOverlay.value || !editor.value) return;
+  if (activeEnBlockId.value) {
+    enSubRefs.get(activeEnBlockId.value)?.commitAndFlush();
+  }
+  editor.value.commands.undo();
+}
+
+function triggerDeleteWholePair() {
+  if (showAgentOverlay.value || !editor.value || activeEnBlockId.value) return;
+  const res = deleteCurrentBilingualBlock(editor.value);
+  if (!res.deleted) {
+    ui.showToast("请将光标放在可删除的中文正文段落或章节标题内（至少保留一段正文）");
+    return;
+  }
+  ui.showToast(
+    res.hadEn
+      ? `已整对删除该${res.label}（含对应英文），可按 Ctrl+Z 撤销`
+      : `已删除该${res.label}，可按 Ctrl+Z 撤销`,
+  );
+}
+
+function scrollBehaviorPref(): ScrollBehavior {
+  try {
+    if (window.matchMedia("(prefers-reduced-motion: reduce)").matches) return "auto";
+  } catch {
+    // ignore matchMedia restriction
+  }
+  return "smooth";
+}
+
+function registerJumpEl(
+  articleId: string,
+  lang: SplitImageLanguage,
+  kind: JumpBlockKind,
+  id: string,
+  el: HTMLElement | null,
+) {
+  const key = `${articleId}:${lang}:${kind}:${id}`;
+  if (el) {
+    jumpRegistry.set(key, el);
+  } else {
+    jumpRegistry.delete(key);
+  }
+}
+
+function resolveJumpElement(lang: SplitImageLanguage, kind: JumpBlockKind, id: string): HTMLElement | null {
+  const aid = article.value?.id || "";
+  const regKey = `${aid}:${lang}:${kind}:${id}`;
+  const registered = jumpRegistry.get(regKey);
+  if (registered && registered.isConnected) return registered;
+
+  if (lang === "zh") {
+    if (kind === "pair") {
+      return document.querySelector(`.ProseMirror [data-pair-id="${id}"]`) as HTMLElement | null;
+    }
+    if (kind === "heading") {
+      return document.querySelector(`.ProseMirror [data-heading-id="${id}"]`) as HTMLElement | null;
+    }
+    if (kind === "card") {
+      return document.getElementById(`card-slot-zh-${id}`) || document.getElementById(`card-slot-${id}`);
+    }
+    if (kind === "table") return document.getElementById(`node-${id}`);
+    if (kind === "orig") return document.getElementById(`orig-img-${id}`);
+    if (kind === "list" && editor.value) {
+      let listOrdinal = -1;
+      let cur = 0;
+      editor.value.state.doc.forEach((child) => {
+        if (child.type.name === "bulletList" || child.type.name === "orderedList") {
+          if (String(child.attrs.id || "") === id) listOrdinal = cur;
+          cur += 1;
+        }
+      });
+      if (listOrdinal >= 0) {
+        const lists = document.querySelectorAll<HTMLElement>(".ProseMirror > ul, .ProseMirror > ol");
+        return lists[listOrdinal] || null;
+      }
+    }
+  } else {
+    if (kind === "pair" || kind === "heading") return document.getElementById(`en-block-${id}`);
+    if (kind === "card") return document.getElementById(`card-slot-en-${id}`);
+    if (kind === "table") return document.getElementById(`en-table-${id}`);
+    if (kind === "list") return document.getElementById(`en-list-${id}`);
+    if (kind === "orig") return document.getElementById(`en-orig-${id}`);
+  }
+  return null;
+}
+
+function jumpToTarget(
+  lang: SplitImageLanguage,
+  kind: JumpBlockKind,
+  id: string,
+  opts?: { activateEn?: boolean; focusTarget?: boolean },
+) {
+  if (previewExpanded.value) {
+    togglePreviewExpanded(false);
+  }
+  mobileTab.value = "edit";
+  void nextTick(() => {
+    const el = resolveJumpElement(lang, kind, id);
+    if (!el) return;
+    el.scrollIntoView({ behavior: scrollBehaviorPref(), block: "center" });
+    flashingTarget.value = { lang, kind, id };
+    if (kind === "card" && !isSplitLayout.value) flashingCardId.value = id;
+    window.clearTimeout(flashTimer);
+    flashTimer = window.setTimeout(() => {
+      flashingTarget.value = null;
+      if (flashingCardId.value === id) flashingCardId.value = null;
+    }, 1400);
+    if (opts?.activateEn && lang === "en" && (kind === "pair" || kind === "heading")) {
+      activateEnBlock(id);
+    } else if (opts?.focusTarget) {
+      const focusable = el.matches("[tabindex], button, input, textarea")
+        ? el
+        : el.querySelector<HTMLElement>("[tabindex], button, input, textarea");
+      focusable?.focus({ preventScroll: true });
+    }
+  });
+}
+
+function handleBlockDraftStateChange(draftKey: string, dirty: boolean) {
+  const next = new Set(dirtyBlockDrafts.value);
+  if (dirty) next.add(draftKey);
+  else next.delete(draftKey);
+  dirtyBlockDrafts.value = next;
+}
+
+function isAnyEditorBusyOrComposing(): boolean {
+  return Boolean(editor.value?.view.composing || enSubComposing.value || dirtyBlockDrafts.value.size > 0);
+}
+
+async function handleTranslateTableBlock(nodeId: string): Promise<TranslatedTableBlock | null> {
+  if (!article.value) return null;
+  const ok = await flushAllPendingBeforeAction("AI 补译表格前");
+  if (!ok || !article.value) return null;
+  try {
+    const res = await api.translateBlocks(article.value.id, article.value.revision, [nodeId]);
+    return res.blocks.find((b): b is TranslatedTableBlock => b.id === nodeId && b.type === "protectedTable") || null;
+  } catch (e) {
+    ui.showToast(e instanceof ApiError ? e.message : "表格 AI 补译失败");
+    return null;
+  }
+}
+
+async function handleSaveTableTranslation(
+  nodeId: string,
+  payload: { headersEn: string[]; rowsEn: string[][]; enSourceHash?: string },
+): Promise<boolean> {
+  if (!article.value || !editor.value) return false;
+  const attrsPatch: Record<string, unknown> = {
+    headersEn: payload.headersEn,
+    rowsEn: payload.rowsEn,
+    enNeedsReview: false,
+  };
+  const deleteAttrs: string[] = [];
+  if (payload.enSourceHash) attrsPatch.enSourceHash = payload.enSourceHash;
+  else deleteAttrs.push("enSourceHash");
+
+  // 局部更新主文档节点 attrs，避免整篇 setContent 重置
+  const applied = updateBlockAttrsInMainEditor(editor.value, {
+    nodeId,
+    nodeTypes: ["protectedTable"],
+    attrsPatch,
+    deleteAttrs,
+  });
+  if (!applied) {
+    ui.showToast("未找到目标表格节点，请刷新后重试");
+    return false;
+  }
+  const saved = await flushSave();
+  if (saved) {
+    ui.showToast("表格英文译文已保存确认");
+  }
+  return saved;
+}
+
+async function handleTranslateListBlock(nodeId: string): Promise<TranslatedListBlock | null> {
+  if (!article.value) return null;
+  const ok = await flushAllPendingBeforeAction("AI 补译列表前");
+  if (!ok || !article.value) return null;
+  try {
+    const res = await api.translateBlocks(article.value.id, article.value.revision, [nodeId]);
+    return res.blocks.find((b): b is TranslatedListBlock => b.id === nodeId && b.type !== "protectedTable") || null;
+  } catch (e) {
+    ui.showToast(e instanceof ApiError ? e.message : "列表 AI 补译失败");
+    return null;
+  }
+}
+
+async function handleSaveListTranslation(
+  nodeId: string,
+  payload: { enItems: string[][]; enSourceHash?: string },
+): Promise<boolean> {
+  if (!article.value || !editor.value) return false;
+  const attrsPatch: Record<string, unknown> = {
+    enItems: payload.enItems,
+    enNeedsReview: false,
+  };
+  const deleteAttrs: string[] = [];
+  if (payload.enSourceHash) attrsPatch.enSourceHash = payload.enSourceHash;
+  else deleteAttrs.push("enSourceHash");
+
+  const applied = updateBlockAttrsInMainEditor(editor.value, {
+    nodeId,
+    nodeTypes: ["bulletList", "orderedList"],
+    attrsPatch,
+    deleteAttrs,
+  });
+  if (!applied) {
+    ui.showToast("未找到目标列表节点，请刷新后重试");
+    return false;
+  }
+  const saved = await flushSave();
+  if (saved) {
+    ui.showToast("列表英文译文已保存确认");
+  }
+  return saved;
+}
+
+function markLocalDirtyAndScheduleSave() {
+  localChangeSeq += 1;
+  window.clearTimeout(saveTimer);
+  saveStatus.value = "saving";
+  saveTimer = window.setTimeout(() => {
+    void flushSave();
+  }, 650);
+}
+
+async function executeSingleSavePass(): Promise<boolean> {
+  if (!article.value || !editor.value) return true;
+  const boundArticleId = article.value.id;
+  const sentSeq = localChangeSeq;
+  const baseline = lastSyncedSnapshot || captureBaselineSnapshot(article.value);
+  const normalizedDoc = normalizeDocBeforeSave(editor.value.getJSON() as Record<string, unknown>);
+  const sentTitle = titleInput.value;
+  const sentTitleEn = titleEnInput.value;
+  const sentAuthor = authorInput.value;
+
+  try {
+    const updated = await api.updateArticle(boundArticleId, {
+      revision: article.value.revision,
+      title: sentTitle,
+      titleEn: sentTitleEn,
+      author: sentAuthor,
+      document: normalizedDoc,
+    });
+    if (!article.value || article.value.id !== boundArticleId) return true;
+
+    // 仅更新 revision、服务端元数据与已确认基线；不重置编辑器光标，若请求期间有新输入则绝不误标 saved
+    const latestFromServerDoc = updated.document as Record<string, unknown>;
+    article.value = {
+      ...updated,
+      document: localChangeSeq > sentSeq ? normalizedDoc : latestFromServerDoc,
+    };
+    lastSyncedSnapshot = captureBaselineSnapshot(updated, latestFromServerDoc);
+    savedChangeSeq = Math.max(savedChangeSeq, sentSeq);
+    conflictMessage.value = "";
+    if (localChangeSeq <= savedChangeSeq) {
+      saveStatus.value = "saved";
+      // 若服务端规范化更新了表格/列表 enSourceHash 或 enNeedsReview，轻量同步到本地节点 attrs
+      syncServerBlockAttrsIfChanged(latestFromServerDoc);
+    }
+    refreshPreview();
+    return true;
+  } catch (e) {
+    if (!article.value || article.value.id !== boundArticleId) return false;
+    if (e instanceof ApiError && e.status === 409) {
+      // 按基线 / 本地 / 远端三方合并，仅单侧无冲突变更可自动合并，冲突时保留本地不盲重试
+      try {
+        const latest = await api.getArticle(boundArticleId);
+        if (!article.value || article.value.id !== boundArticleId) return false;
+        const mergeRes = threeWayMergeArticle(
+          baseline,
+          { title: sentTitle, titleEn: sentTitleEn, author: sentAuthor, document: normalizedDoc },
+          captureBaselineSnapshot(latest),
+        );
+        if (mergeRes.ok && mergeRes.merged) {
+          const mergedNormDoc = normalizeDocBeforeSave(mergeRes.merged.document);
+          const savedMerged = await api.updateArticle(boundArticleId, {
+            revision: latest.revision,
+            title: mergeRes.merged.title,
+            titleEn: mergeRes.merged.titleEn,
+            author: mergeRes.merged.author,
+            document: mergedNormDoc,
+          });
+          if (!article.value || article.value.id !== boundArticleId) return true;
+          savedChangeSeq = Math.max(savedChangeSeq, sentSeq);
+          conflictMessage.value = "";
+
+          // P2-3: 若远端有文档差异但当前正处于组词/草稿编辑中，先暂存待回写结果，绝不提前前移基线或盲置 saved
+          const canApplyMergedNow =
+            localChangeSeq <= savedChangeSeq &&
+            (!mergeRes.remoteChangedDoc || (Boolean(editor.value) && !isAnyEditorBusyOrComposing()));
+
+          if (canApplyMergedNow) {
+            article.value = { ...savedMerged, document: savedMerged.document };
+            lastSyncedSnapshot = captureBaselineSnapshot(savedMerged);
+            pendingMergedRemote.value = null;
+            titleInput.value = savedMerged.title;
+            titleEnInput.value = savedMerged.titleEn;
+            authorInput.value = savedMerged.author;
+            if (mergeRes.remoteChangedDoc && editor.value) {
+              applyingRemoteDoc = true;
+              replaceMainDocWithoutHistory(editor.value, savedMerged.document);
+              applyingRemoteDoc = false;
+              docVersion.value += 1;
+              syncViewPluginState();
+            }
+            saveStatus.value = "saved";
+            refreshPreview();
+          } else {
+            article.value = { ...article.value, revision: savedMerged.revision, updatedAt: savedMerged.updatedAt };
+            if (mergeRes.remoteChangedDoc) {
+              pendingMergedRemote.value = { articleId: boundArticleId, saved: savedMerged };
+            }
+            saveStatus.value = "saving";
+          }
+          return true;
+        }
+        saveStatus.value = "conflict";
+        conflictMessage.value = mergeRes.reason || e.message;
+        ui.showToast(`检测到版本冲突（${conflictMessage.value}），已保留本地未保存内容`);
+        return false;
+      } catch {
+        saveStatus.value = "conflict";
+        conflictMessage.value = e.message;
+        ui.showToast("检测到版本冲突，已保留本地未保存内容");
+        return false;
+      }
+    }
+    saveStatus.value = "error";
+    ui.showToast(e instanceof ApiError ? e.message : "保存失败");
+    return false;
+  }
+}
+
+function syncServerBlockAttrsIfChanged(serverDoc: Record<string, unknown>) {
+  if (!editor.value || applyingRemoteDoc) return;
+  const serverNodes = (serverDoc.content as Record<string, unknown>[]) || [];
+  const serverByKey = new Map<string, Record<string, unknown>>();
+  for (const n of serverNodes) {
+    if (n.type === "protectedTable" || n.type === "bulletList" || n.type === "orderedList") {
+      const id = String((n.attrs as Record<string, unknown> | undefined)?.id || "");
+      if (id) serverByKey.set(`${n.type}:${id}`, n);
+    }
+  }
+  applyingRemoteDoc = true;
+  try {
+    editor.value.state.doc.forEach((child, pos) => {
+      if (child.type.name === "protectedTable" || child.type.name === "bulletList" || child.type.name === "orderedList") {
+        const id = String(child.attrs.id || "");
+        const srv = serverByKey.get(`${child.type.name}:${id}`);
+        if (!srv) return;
+        const sa = (srv.attrs || {}) as Record<string, unknown>;
+        if (child.attrs.enSourceHash !== sa.enSourceHash || child.attrs.enNeedsReview !== sa.enNeedsReview) {
+          editor.value?.view.dispatch(
+            editor.value.state.tr
+              .setNodeMarkup(pos, undefined, {
+                ...child.attrs,
+                enSourceHash: sa.enSourceHash ?? null,
+                enNeedsReview: Boolean(sa.enNeedsReview),
+              })
+              .setMeta("allowHiddenEnMutation", true)
+              .setMeta("addToHistory", false),
+          );
+        }
+      }
+    });
+  } finally {
+    applyingRemoteDoc = false;
+  }
+}
+
+async function flushSave(): Promise<boolean> {
+  window.clearTimeout(saveTimer);
+  if (activeSavePromise) {
+    const prevOk = await activeSavePromise;
+    if (!prevOk) return false;
+    if (localChangeSeq <= savedChangeSeq) return true;
+  }
+  if (!article.value || !editor.value) return true;
+  if (localChangeSeq <= savedChangeSeq && saveStatus.value === "saved") return true;
+
+  saveStatus.value = "saving";
+  const runner = (async () => {
+    let ok = true;
+    while (localChangeSeq > savedChangeSeq) {
+      ok = await executeSingleSavePass();
+      if (!ok) break;
+    }
+    return ok;
+  })();
+  activeSavePromise = runner;
+  try {
+    return await runner;
+  } finally {
+    if (activeSavePromise === runner) {
+      activeSavePromise = null;
+    }
+  }
+}
+
+async function flushAllPendingBeforeAction(actionLabel: string, silentDraftWarn = false): Promise<boolean> {
+  if (activeEnBlockId.value) {
+    enSubRefs.get(activeEnBlockId.value)?.commitAndFlush();
+  }
+  if (dirtyBlockDrafts.value.size > 0 && !silentDraftWarn) {
+    const proceed = window.confirm(
+      `下方英文区还有 ${dirtyBlockDrafts.value.size} 处表格/列表/原图草稿未点击「确认保存」，${actionLabel}是否继续（未确认草稿可能不会包含在本次操作中）？`,
+    );
+    if (!proceed) return false;
+  }
+  if (localChangeSeq > savedChangeSeq || saveStatus.value === "saving") {
+    const ok = await flushSave();
+    if (!ok) {
+      ui.showToast(`${actionLabel}保存未成功，已保留本地内容并中止后续写入`);
+      return false;
+    }
+  }
+  if (saveStatus.value === "conflict") {
+    ui.showToast("当前稿件存在未解决的版本冲突，请先处理后再继续");
+    return false;
+  }
+  return true;
+}
+
+async function handleReviseCard(card: CardItem, feedback: string, imageLanguage?: ImageLanguage) {
+  if (!article.value) return;
+  const savedOk = await flushAllPendingBeforeAction("改图前");
+  if (!savedOk || !article.value) return;
+  const targetLang: ImageLanguage =
+    card.isCover || readingLayout.value !== "zh_then_en" ? "bilingual" : imageLanguage || "zh";
+  const activeVar = targetLang === "zh" ? card.variants?.zh : targetLang === "en" ? card.variants?.en : undefined;
+  const langTag = targetLang === "zh" ? "（中文版）" : targetLang === "en" ? "（英文版）" : "";
+  await suggestStore.reviseAndGenerate({
+    articleId: article.value.id,
+    cardId: card.id,
+    imageLanguage: targetLang,
+    sharedPlanVersion: targetLang === "bilingual" ? undefined : card.sharedPlanVersion || 1,
+    planVersion: targetLang === "bilingual" ? undefined : activeVar?.planVersion || 1,
+    label: `${cardLabel(card)}${langTag}`,
+    feedback,
+    getRevision: () => article.value?.revision ?? 0,
+    onArticleUpdated: (updated) => applyArticleState(updated, false),
+    onTriggerGenerate: (nextCard, prompt, imgLang) => triggerCardImageGen(nextCard, prompt, imgLang),
+  });
+}
+
+async function openDrawerForCard(card: CardItem, imageLanguage?: ImageLanguage) {
+  if (localChangeSeq > savedChangeSeq || saveStatus.value === "saving") {
+    const ok = await flushSave();
+    if (!ok) return;
+  }
+  const targetLang: ImageLanguage =
+    card.isCover || readingLayout.value !== "zh_then_en" ? "bilingual" : imageLanguage || "zh";
+  drawImageLanguage.value = targetLang;
+  drawCardId.value = card.id;
+  locateInPreview(card.id, targetLang);
+}
+
+function locateInPreview(cardId: string, imageLanguage?: ImageLanguage) {
+  const langSel =
+    imageLanguage === "zh" || imageLanguage === "en"
+      ? `[data-preview-card-id="${cardId}"][data-preview-image-language="${imageLanguage}"]`
+      : "";
+  const el =
+    (langSel ? document.querySelector(langSel) : null) ||
+    document.querySelector(`[data-preview-card-id="${cardId}"]`);
+  if (el) {
+    el.scrollIntoView({ behavior: scrollBehaviorPref(), block: "center" });
+  }
+}
+
+function locateInEditor(cardId: string, openDrawer = true, imageLanguage?: ImageLanguage) {
+  const card = article.value?.cards.find((c) => c.id === cardId);
+  const targetLang: ImageLanguage =
+    !card || card.isCover || readingLayout.value !== "zh_then_en" ? "bilingual" : imageLanguage || "zh";
+  if (isSplitLayout.value && card && !card.isCover) {
+    const splitLang: SplitImageLanguage = targetLang === "en" ? "en" : "zh";
+    jumpToTarget(splitLang, "card", cardId);
+    if (openDrawer) {
+      drawImageLanguage.value = splitLang;
+      drawCardId.value = card.id;
+    }
+    return;
+  }
   if (previewExpanded.value) {
     togglePreviewExpanded(false);
   }
@@ -1713,16 +2904,14 @@ function locateInEditor(cardId: string, openDrawer = true) {
   void nextTick(() => {
     const el = document.getElementById(`card-slot-${cardId}`);
     if (el) {
-      el.scrollIntoView({ behavior: "smooth", block: "center" });
+      el.scrollIntoView({ behavior: scrollBehaviorPref(), block: "center" });
       flashingCardId.value = cardId;
       window.setTimeout(() => {
         if (flashingCardId.value === cardId) flashingCardId.value = null;
       }, 1400);
-      if (openDrawer) {
-        const card = article.value?.cards.find((c) => c.id === cardId);
-        if (card) {
-          drawCardId.value = card.id;
-        }
+      if (openDrawer && card) {
+        drawImageLanguage.value = targetLang;
+        drawCardId.value = card.id;
       }
     }
   });
@@ -1732,11 +2921,14 @@ function onPreviewClick(e: MouseEvent) {
   const target = (e.target as HTMLElement | null)?.closest("[data-preview-card-id]") as HTMLElement | null;
   if (!target) return;
   const cid = target.dataset.previewCardId;
-  if (cid) locateInEditor(cid);
+  const rawLang = target.dataset.previewImageLanguage;
+  const imgLang: ImageLanguage | undefined =
+    rawLang === "zh" || rawLang === "en" || rawLang === "bilingual" ? rawLang : undefined;
+  if (cid) locateInEditor(cid, true, imgLang);
 }
 
 function triggerConvert() {
-  if (!editor.value) return;
+  if (!editor.value || activeEnBlockId.value) return;
   const res = extractSelectedPairIds(editor.value);
   if (!res.ok) {
     ui.showToast(res.error || "请先选中正文段落");
@@ -1755,7 +2947,8 @@ function triggerConvert() {
 
 async function confirmConvert(payload: { cardType: string; note: string }) {
   if (!article.value || !convertDialog.value) return;
-  if (saveStatus.value === "saving") await flushSave();
+  const savedOk = await flushAllPendingBeforeAction("转为配图前");
+  if (!savedOk || !article.value) return;
   convertBusy.value = true;
   try {
     const res = await api.createGroup(article.value.id, {
@@ -1769,7 +2962,7 @@ async function confirmConvert(payload: { cardType: string; note: string }) {
     ui.showToast("已将所选段落组转为配图槽位");
     const firstCardId = res.cardIds[0];
     if (firstCardId) {
-      window.setTimeout(() => locateInEditor(firstCardId), 120);
+      window.setTimeout(() => locateInEditor(firstCardId, true, isSplitLayout.value ? "zh" : "bilingual"), 120);
     }
   } catch (e) {
     ui.showToast(e instanceof ApiError ? e.message : "转为配图失败");
@@ -1781,7 +2974,8 @@ async function confirmConvert(payload: { cardType: string; note: string }) {
 async function handleManualSnapshot() {
   if (!article.value) return;
   moreOpen.value = false;
-  if (saveStatus.value === "saving") await flushSave();
+  const savedOk = await flushAllPendingBeforeAction("记录恢复点前");
+  if (!savedOk || !article.value) return;
   try {
     const res = await api.createSnapshot(article.value.id, article.value.revision, "手动记录恢复点");
     article.value.snapshotCount = res.snapshotCount;
@@ -1791,14 +2985,73 @@ async function handleManualSnapshot() {
   }
 }
 
-async function handleUploadOriginalImage(nodeId: string, file: File) {
+function mergeOriginalImageNodeFromServer(nodeId: string, updated: ArticleDetail) {
+  const srvNodes = ((updated.document as { content?: Record<string, unknown>[] } | undefined)?.content) || [];
+  const srvNode = srvNodes.find(
+    (n) => n.type === "originalImage" && String((n.attrs as Record<string, unknown> | undefined)?.id || "") === nodeId,
+  );
+  if (editor.value && srvNode) {
+    applyingRemoteDoc = true;
+    try {
+      updateBlockAttrsInMainEditor(editor.value, {
+        nodeId,
+        nodeTypes: ["originalImage"],
+        attrsPatch: (srvNode.attrs || {}) as Record<string, unknown>,
+        addToHistory: false,
+      });
+      docVersion.value += 1;
+    } finally {
+      applyingRemoteDoc = false;
+    }
+  }
+  article.value = {
+    ...updated,
+    document: editor.value ? normalizeDocBeforeSave(editor.value.getJSON() as Record<string, unknown>) : updated.document,
+  };
+  lastSyncedSnapshot = captureBaselineSnapshot(updated, article.value.document);
+  refreshPreview();
+}
+
+async function handleUploadOriginalImage(nodeId: string, file: File, imageLanguage: ImageLanguage = "zh") {
   if (!article.value) return;
+  const savedOk = await flushAllPendingBeforeAction("上传原图前");
+  if (!savedOk || !article.value) return;
   try {
-    const res = await api.uploadOriginalImage(article.value.id, nodeId, article.value.revision, file);
-    applyArticleState(res.article, true);
-    ui.showToast("原稿图片已补传");
+    const res = await api.uploadOriginalImage(article.value.id, nodeId, article.value.revision, file, imageLanguage);
+    mergeOriginalImageNodeFromServer(nodeId, res.article);
+    ui.showToast(imageLanguage === "en" ? "英文界面截图已上传" : "原稿图片已补传");
   } catch (e) {
     ui.showToast(e instanceof ApiError ? e.message : "补传图片失败");
+  }
+}
+
+async function handleUpdateOriginalImagePolicy(
+  nodeId: string,
+  payload: {
+    enPolicy: OriginalImageEnPolicy;
+    enSteps?: string;
+    captionEn?: string;
+    sourceLanguage?: OriginalImageSourceLanguage;
+    confirmNeutral?: boolean;
+    file?: File;
+  },
+): Promise<boolean> {
+  if (!article.value) return false;
+  const savedOk = await flushAllPendingBeforeAction("保存原图英文策略前", true);
+  if (!savedOk || !article.value) return false;
+  try {
+    await api.resolveOriginalImageEn(article.value.id, {
+      revision: article.value.revision,
+      nodeId,
+      ...payload,
+    });
+    const refreshed = await api.getArticle(article.value.id);
+    mergeOriginalImageNodeFromServer(nodeId, refreshed);
+    ui.showToast("英文区原图处理方式已保存");
+    return true;
+  } catch (e) {
+    ui.showToast(e instanceof ApiError ? e.message : "保存原图英文策略失败");
+    return false;
   }
 }
 
@@ -1808,7 +3061,7 @@ const noteStyles = [
 ] as const;
 
 function toggleParagraphStyle(tag: "blockquote" | "elder" | "robot") {
-  if (!editor.value) return;
+  if (!editor.value || activeEnBlockId.value) return;
   const { from } = editor.value.state.selection;
   const $pos = editor.value.state.doc.resolve(from);
   const idx = $pos.index(0);
@@ -1824,22 +3077,33 @@ function toggleParagraphStyle(tag: "blockquote" | "elder" | "robot") {
       .setNodeMarkup(posBefore, undefined, { ...node.attrs, tag: nextTag, userEdited: true })
       .setMeta("allowHiddenEnMutation", true),
   );
-  scheduleSave();
+  markLocalDirtyAndScheduleSave();
 }
 
 const bus: WorkbenchEditorBus = {
   article,
   jobStatus,
   activeCardId: drawCardId,
+  activeCardLanguage: drawImageLanguage,
   flashingCardId,
-  onOpenDraw: (card) => openDrawerForCard(card),
-  onGenerateCardImage: (card) => {
-    void triggerCardImageGen(card);
+  flashingTarget,
+  isLocked: showAgentOverlay,
+  onOpenDraw: (card, imageLanguage) => openDrawerForCard(card, imageLanguage),
+  onGenerateCardImage: (card, imageLanguage) => {
+    void triggerCardImageGen(card, undefined, imageLanguage);
   },
   onRetryCard: (cardId) => {
     retryJobUnit("card", cardId);
   },
   onUploadOriginalImage: handleUploadOriginalImage,
+  onUpdateOriginalImagePolicy: handleUpdateOriginalImagePolicy,
+  onTranslateTableBlock: handleTranslateTableBlock,
+  onSaveTableTranslation: handleSaveTableTranslation,
+  onTranslateListBlock: handleTranslateListBlock,
+  onSaveListTranslation: handleSaveListTranslation,
+  registerJumpEl,
+  onJumpToTarget: (lang, kind, id) => jumpToTarget(lang, kind, id),
+  onBlockDraftStateChange: handleBlockDraftStateChange,
 };
 provide("workbenchBus", bus);
 
@@ -1883,19 +3147,69 @@ onBeforeUnmount(() => {
   pollRequestSeq += 1;
   loadRequestSeq += 1;
   window.clearTimeout(saveTimer);
+  window.clearTimeout(flashTimer);
   stopJobPolling();
   stopImageGenPolling();
+  editor.value?.view?.dom?.removeEventListener("compositionend", onMainEditorCompositionEnd);
   window.removeEventListener("click", onGlobalClick);
   window.removeEventListener("keydown", onGlobalKeydown);
   window.removeEventListener("resize", syncTitleHeights);
 });
 
-watch(editor, (ed) => {
+function tryFlushPendingMergedRemote() {
+  const pending = pendingMergedRemote.value;
+  if (!pending || !article.value || !editor.value) return;
+  if (pending.articleId !== article.value.id) {
+    pendingMergedRemote.value = null;
+    return;
+  }
+  if (isAnyEditorBusyOrComposing()) return;
+  if (localChangeSeq > savedChangeSeq) {
+    // 延迟期间又有新输入：清除旧待同步并交给串行保存队列按最新 revision 与未前移基线再合一次
+    pendingMergedRemote.value = null;
+    void flushSave();
+    return;
+  }
+  pendingMergedRemote.value = null;
+  const saved = pending.saved;
+  article.value = { ...saved, document: saved.document };
+  lastSyncedSnapshot = captureBaselineSnapshot(saved);
+  titleInput.value = saved.title;
+  titleEnInput.value = saved.titleEn;
+  authorInput.value = saved.author;
+  applyingRemoteDoc = true;
+  replaceMainDocWithoutHistory(editor.value, saved.document);
+  applyingRemoteDoc = false;
+  docVersion.value += 1;
+  syncViewPluginState();
+  saveStatus.value = "saved";
+  refreshPreview();
+}
+
+const onMainEditorCompositionEnd = () => {
+  window.setTimeout(() => tryFlushPendingMergedRemote(), 0);
+};
+
+watch(
+  [enSubComposing, () => dirtyBlockDrafts.value.size, pendingMergedRemote],
+  () => {
+    if (pendingMergedRemote.value) {
+      tryFlushPendingMergedRemote();
+    }
+  },
+);
+
+watch(editor, (ed, prevEd) => {
+  prevEd?.view?.dom?.removeEventListener("compositionend", onMainEditorCompositionEnd);
   if (ed && article.value) {
     applyingRemoteDoc = true;
-    ed.commands.setContent(article.value.document, false);
+    replaceMainDocWithoutHistory(ed, article.value.document);
     applyingRemoteDoc = false;
+    docVersion.value += 1;
     syncViewPluginState();
+  }
+  if (ed) {
+    ed.view.dom.addEventListener("compositionend", onMainEditorCompositionEnd);
   }
 });
 
@@ -1961,7 +3275,7 @@ watch(
         v-if="article"
         class="header-stage-pill hide-sm"
         :class="`is-${workbenchStage.tone}`"
-        :title="workbenchStage.statusTooltip"
+        :title="stageStatusTooltip"
       >
         <span v-if="workbenchStage.tone === 'running'" class="ai-pulse-dot" />
         <span v-else class="header-stage-dot" />
@@ -2067,6 +3381,51 @@ watch(
       >
         <AppIcon :name="ui.theme === 'dark' ? 'sun' : 'moon'" />
       </button>
+
+      <!-- 主流程操作条：一键 AI 排版 → 生成中文图 (N) → 生成英文图 (N) → 推微信草稿 -->
+      <template v-if="isSplitLayout">
+        <button
+          v-if="ui.auth.aiConfigured && !hasAiLayout"
+          type="button"
+          class="outline"
+          :disabled="startingAi || isAiRunning"
+          @click="startAiAutoLayout"
+        >
+          <AppIcon name="ai" />
+          一键 AI 排版
+        </button>
+        <template v-if="bodyActiveCards.length > 0">
+          <button
+            type="button"
+            class="outline"
+            :disabled="batchGeneratingSplitLang !== null || (ui.auth.aiImageConfigured && eligibleSplitZhCards.length === 0)"
+            :title="!ui.auth.aiImageConfigured ? '请先在后台管理配置 AI 生图模型' : '按中文单语提示词批量生成待制作中文图'"
+            @click="triggerSplitBatchGenerate('zh')"
+          >
+            <AppIcon name="img" />
+            {{
+              batchGeneratingSplitLang === "zh"
+                ? "提交中…"
+                : `生成中文图 (${eligibleSplitZhCards.length})`
+            }}
+          </button>
+          <button
+            type="button"
+            class="outline"
+            :disabled="batchGeneratingSplitLang !== null || (ui.auth.aiImageConfigured && eligibleSplitEnCards.length === 0)"
+            :title="!ui.auth.aiImageConfigured ? '请先在后台管理配置 AI 生图模型' : '按英文单语提示词批量生成待制作英文图'"
+            @click="triggerSplitBatchGenerate('en')"
+          >
+            <AppIcon name="img" />
+            {{
+              batchGeneratingSplitLang === "en"
+                ? "提交中…"
+                : `生成英文图 (${eligibleSplitEnCards.length})`
+            }}
+          </button>
+        </template>
+      </template>
+
       <button
         type="button"
         class="primary"
@@ -2074,7 +3433,7 @@ watch(
         @click="openPreflight"
       >
         <AppIcon name="send" />
-        送入微信草稿箱
+        {{ isSplitLayout ? "推微信草稿" : "送入微信草稿箱" }}
       </button>
     </header>
 
@@ -2116,8 +3475,10 @@ watch(
             class="tool-icon"
             title="粗体"
             aria-label="粗体"
-            :class="{ active: editor?.isActive('bold') }"
-            @click="editor?.chain().focus().toggleBold().run()"
+            :class="{ active: isInlineMarkActive('bold') }"
+            :disabled="showAgentOverlay"
+            @mousedown.prevent
+            @click="toggleInlineMark('bold')"
           >
             <AppIcon name="bold" />
           </button>
@@ -2126,8 +3487,10 @@ watch(
             class="tool-icon"
             title="高亮"
             aria-label="高亮"
-            :class="{ active: editor?.isActive('highlight') }"
-            @click="editor?.chain().focus().toggleHighlight().run()"
+            :class="{ active: isInlineMarkActive('highlight') }"
+            :disabled="showAgentOverlay"
+            @mousedown.prevent
+            @click="toggleInlineMark('highlight')"
           >
             <AppIcon name="highlight" />
           </button>
@@ -2136,8 +3499,10 @@ watch(
             class="tool-icon"
             title="下划线"
             aria-label="下划线"
-            :class="{ active: editor?.isActive('underline') }"
-            @click="editor?.chain().focus().toggleUnderline().run()"
+            :class="{ active: isInlineMarkActive('underline') }"
+            :disabled="showAgentOverlay"
+            @mousedown.prevent
+            @click="toggleInlineMark('underline')"
           >
             <AppIcon name="underline" />
           </button>
@@ -2146,35 +3511,49 @@ watch(
             class="tool-icon"
             title="行内代码"
             aria-label="行内代码"
-            :class="{ active: editor?.isActive('code') }"
-            @click="editor?.chain().focus().toggleCode().run()"
+            :class="{ active: isInlineMarkActive('code') }"
+            :disabled="showAgentOverlay"
+            @mousedown.prevent
+            @click="toggleInlineMark('code')"
           >
             <AppIcon name="code" />
           </button>
           <span class="divider tool-sep" />
-          <button type="button" class="tool-icon" title="引用" aria-label="引用" @click="toggleParagraphStyle('blockquote')">
+          <button
+            type="button"
+            class="tool-icon"
+            title="引用（仅中文区结构操作）"
+            aria-label="引用"
+            :disabled="showAgentOverlay || Boolean(activeEnBlockId)"
+            @click="toggleParagraphStyle('blockquote')"
+          >
             <AppIcon name="quote" />
           </button>
           <button
-            v-for="item in noteStyles" :key="item.tag" type="button"
+            v-for="item in noteStyles"
+            :key="item.tag"
+            type="button"
             :title="item.label + '，再次点击恢复正文'"
             :aria-pressed="!!editor?.isActive('bilingualPair', { tag: item.tag })"
             :class="{ active: editor?.isActive('bilingualPair', { tag: item.tag }) }"
-            :disabled="showAgentOverlay"
+            :disabled="showAgentOverlay || Boolean(activeEnBlockId)"
             @click="toggleParagraphStyle(item.tag)"
           >{{ item.label }}</button>
           <button
             type="button"
             class="tool-icon"
-            title="撤销"
+            title="撤销（统一回退主文档历史）"
             aria-label="撤销"
-            @click="editor?.chain().focus().undo().run()"
+            :disabled="showAgentOverlay"
+            @mousedown.prevent
+            @click="triggerUndo"
           >
             <AppIcon name="undo" />
           </button>
           <button
             type="button"
             title="在光标处拆段或插入新段落"
+            :disabled="showAgentOverlay || Boolean(activeEnBlockId)"
             @click="editor && splitOrInsertBilingualPair(editor)"
           >
             拆段
@@ -2182,18 +3561,34 @@ watch(
           <button
             type="button"
             title="在当前块后插入章节小标题"
+            :disabled="showAgentOverlay || Boolean(activeEnBlockId)"
             @click="editor && insertBilingualHeadingAfter(editor)"
           >
             + 标题
           </button>
+          <button
+            v-if="isSplitLayout"
+            type="button"
+            title="整对删除当前双语段落或小标题（可撤销）"
+            :disabled="showAgentOverlay || Boolean(activeEnBlockId)"
+            @click="triggerDeleteWholePair"
+          >
+            删整对
+          </button>
           <span class="divider tool-sep" />
-          <button type="button" class="link" @click="triggerConvert">
+          <button
+            type="button"
+            class="link"
+            :disabled="showAgentOverlay || Boolean(activeEnBlockId)"
+            @click="triggerConvert"
+          >
             <AppIcon name="img" />
             转为配图
           </button>
           </div>
           <div class="editor-tools-right">
             <div
+              v-if="isLegacyPaired"
               class="view-mode-switch"
               role="radiogroup"
               aria-label="编辑区视图模式"
@@ -2233,7 +3628,7 @@ watch(
                 <span v-else-if="cardNavTone !== 'idle'" class="card-nav-dot" :class="`is-${cardNavTone}`" />
                 <AppIcon v-else name="ip" />
                 <span>配图</span>
-                <span class="card-nav-count">{{ coverReadyCount + bodyReadyCount }}/{{ allActiveCards.length }}</span>
+                <span class="card-nav-count">{{ coverReadyCount + bodyReadyCount }}/{{ totalVisualSlots }}</span>
                 <AppIcon name="chevronDown" class="card-nav-caret" :class="{ 'is-open': cardNavOpen }" />
               </button>
 
@@ -2242,8 +3637,8 @@ watch(
                   <div class="card-nav-popover-head">
                     <strong>配图导航</strong>
                     <small class="card-progress-count">
-                      已采用 {{ coverReadyCount + bodyReadyCount }}/{{ allActiveCards.length }}
-                      <template v-if="cardNavGeneratingCount > 0"> · 生成中 {{ cardNavGeneratingCount }}</template>
+                      已采用 {{ coverReadyCount + bodyReadyCount }}/{{ totalVisualSlots }}
+                      <template v-if="cardNavGeneratingCount > 0"> · 进行中 {{ cardNavGeneratingCount }}</template>
                       <template v-if="cardNavPendingAdoptCount > 0"> · 待核对 {{ cardNavPendingAdoptCount }}</template>
                       <template v-if="cardNavStaleCount > 0"> · 变更 {{ cardNavStaleCount }}</template>
                       <template v-if="cardNavFailedCount > 0"> · 失败 {{ cardNavFailedCount }}</template>
@@ -2255,11 +3650,21 @@ watch(
                       :key="c.id"
                       type="button"
                       class="card-nav-pill"
-                      :class="[`is-${cardProgressState(c)}`, { 'is-active': drawCardId === c.id }]"
+                      :class="[
+                        `is-${cardProgressState(c) === 'prompt-queued' || cardProgressState(c) === 'prompt-writing' ? 'generating' : cardProgressState(c)}`,
+                        { 'is-active': drawCardId === c.id },
+                      ]"
                       :title="`${cardLabel(c)} · ${cardProgressLabel(c)}`"
                       @click="jumpToCard(c)"
                     >
-                      <span v-if="cardProgressState(c) === 'generating'" class="ai-pulse-dot" />
+                      <span
+                        v-if="
+                          cardProgressState(c) === 'generating' ||
+                          cardProgressState(c) === 'prompt-queued' ||
+                          cardProgressState(c) === 'prompt-writing'
+                        "
+                        class="ai-pulse-dot"
+                      />
                       <span v-else class="card-nav-dot" />
                       <span>{{ cardLabel(c) }}</span>
                       <small v-if="cardProgressState(c) !== 'adopted'">{{ cardProgressLabel(c) }}</small>
@@ -2269,7 +3674,7 @@ watch(
               </Transition>
             </div>
             <button
-              v-if="ui.auth.aiImageConfigured && (eligibleBatchGenCount > 0 || activeImageGenCount > 0)"
+              v-if="isLegacyPaired && ui.auth.aiImageConfigured && (eligibleBatchGenCount > 0 || activeImageGenCount > 0)"
               type="button"
               class="outline"
               :disabled="batchGenerating || eligibleBatchGenCount === 0"
@@ -2284,14 +3689,14 @@ watch(
               }}
             </button>
             <button
-              v-if="ui.auth.aiConfigured && !hasAiLayout"
+              v-if="isLegacyPaired && ui.auth.aiConfigured && !hasAiLayout"
               type="button"
               class="outline"
               :disabled="startingAi"
               @click="startAiAutoLayout"
             >
               <AppIcon name="ai" />
-              AI 排版
+              一键 AI 排版
             </button>
           </div>
         </div>
@@ -2300,12 +3705,52 @@ watch(
           <div
             class="paper-inner"
             :class="{
-              'is-mode-zh': editorViewMode === 'zh',
-              'is-mode-bilingual': editorViewMode === 'bilingual',
+              'is-mode-zh': isSplitLayout || editorViewMode === 'zh',
+              'is-mode-bilingual': isLegacyPaired && editorViewMode === 'bilingual',
+              'is-split-layout': isSplitLayout,
               'is-ai-translating': isAiTranslating,
               'is-ai-planning': isAiPlanning,
             }"
           >
+            <!-- On-demand Split Prompt Repair Bar (zh_then_en only; shown only when repairable or manual conflict) -->
+            <div
+              v-if="isSplitLayout && (splitRepairableCards.length > 0 || splitManualConflictCards.length > 0)"
+              class="ai-stage-card"
+              style="margin-bottom: 14px"
+            >
+              <div class="ai-stage-top" style="flex-wrap: wrap; gap: 8px">
+                <button
+                  v-if="splitRepairableCards.length > 0"
+                  type="button"
+                  class="outline"
+                  style="height: 28px; font-size: 12px"
+                  :disabled="preparingSplitPrompts || isAiRunning || !ui.auth.aiConfigured"
+                  :title="
+                    isAiRunning
+                      ? 'AI 排版进行中，请等待排版完成后再修复'
+                      : !ui.auth.aiConfigured
+                        ? '请先在后台管理中配置文本 AI 模型'
+                        : splitRepairableCards.map((c) => `${cardLabel(c)}：${c.splitPromptStatus?.reason || '待修复'}`).join('；')
+                  "
+                  @click="triggerRepairSplitPrompts"
+                >
+                  <AppIcon name="ai" />
+                  {{
+                    preparingSplitPrompts
+                      ? "修复分图提示词中…"
+                      : `修复分图提示词 (${splitRepairableCards.length})`
+                  }}
+                </button>
+                <span
+                  v-if="splitManualConflictCards.length > 0"
+                  class="orig-en-badge is-warn"
+                  :title="splitManualConflictCards.map((c) => `${cardLabel(c)}：${c.splitPromptStatus?.reason || '含人工变体'}`).join('；')"
+                >
+                  {{ splitManualConflictCards.length }} 张卡含人工变体，请打开抽屉核对处理
+                </span>
+              </div>
+            </div>
+
             <!-- Stage 2 Non-Blocking Progress & Expandable Per-Card Status Bar -->
             <div
               v-if="!showAgentOverlay && jobStatus && jobStatus.status !== 'completed' && !jobStatus.invalidated"
@@ -2628,6 +4073,7 @@ watch(
                 @keydown.enter.prevent="focusAfterZhTitle"
               />
               <textarea
+                v-if="!isSplitLayout"
                 ref="titleEnInputRef"
                 v-model="titleEnInput"
                 class="title-en-input"
@@ -2785,6 +4231,154 @@ watch(
             </div>
 
             <EditorContent v-if="editor" :editor="editor" />
+
+            <!-- Mode A Lower English Section (zh_then_en only, single scroll axis, projected by stable ID) -->
+            <section
+              v-if="isSplitLayout && editor"
+              id="split-en-section"
+              class="split-en-section"
+              aria-label="English Version 英文编辑区"
+            >
+              <div class="split-en-divider">
+                <span class="split-en-divider-pill">English Version</span>
+                <small>下方英文内容与中文主文档同源实时同步</small>
+              </div>
+
+              <div class="split-en-title-wrap">
+                <textarea
+                  ref="titleEnInputRef"
+                  v-model="titleEnInput"
+                  class="title-input split-en-title-input"
+                  rows="1"
+                  aria-label="英文标题"
+                  placeholder="Enter English article title..."
+                  :readonly="showAgentOverlay"
+                  @input="handleTitleInput"
+                  @keydown.enter.prevent="editableEnBlockIds[0] && activateEnBlock(editableEnBlockIds[0])"
+                />
+              </div>
+
+              <div class="split-en-blocks">
+                <template v-for="blk in splitEnBlocks" :key="blk.key">
+                  <SplitEnBlockEditor
+                    v-if="blk.kind === 'heading'"
+                    :ref="(el) => setEnSubRef(blk.id, el)"
+                    :main-editor="editor"
+                    :article-id="article.id"
+                    :block-id="blk.id"
+                    block-type="bilingualHeading"
+                    :level="blk.level"
+                    :en-node-json="blk.enNodeJson"
+                    :en-content-sig="blk.enContentSig"
+                    :locked="showAgentOverlay"
+                    :is-active="activeEnBlockId === blk.id"
+                    :is-flashing="
+                      Boolean(flashingTarget && flashingTarget.lang === 'en' && flashingTarget.kind === 'heading' && flashingTarget.id === blk.id)
+                    "
+                    @activate="activateEnBlock"
+                    @deactivate="deactivateEnBlock"
+                    @move-next="(id) => moveEnBlockFocus(id, 1)"
+                    @move-prev="(id) => moveEnBlockFocus(id, -1)"
+                    @composing-change="(c) => { enSubComposing = c; }"
+                    @selection-change="enSubSelTick += 1"
+                  />
+
+                  <SplitEnBlockEditor
+                    v-else-if="blk.kind === 'pair'"
+                    :ref="(el) => setEnSubRef(blk.id, el)"
+                    :main-editor="editor"
+                    :article-id="article.id"
+                    :block-id="blk.id"
+                    block-type="bilingualPair"
+                    :tag="blk.tag"
+                    :en-node-json="blk.enNodeJson"
+                    :en-content-sig="blk.enContentSig"
+                    :locked="showAgentOverlay"
+                    :is-active="activeEnBlockId === blk.id"
+                    :is-flashing="
+                      Boolean(flashingTarget && flashingTarget.lang === 'en' && flashingTarget.kind === 'pair' && flashingTarget.id === blk.id)
+                    "
+                    @activate="activateEnBlock"
+                    @deactivate="deactivateEnBlock"
+                    @move-next="(id) => moveEnBlockFocus(id, 1)"
+                    @move-prev="(id) => moveEnBlockFocus(id, -1)"
+                    @composing-change="(c) => { enSubComposing = c; }"
+                    @selection-change="enSubSelTick += 1"
+                  />
+
+                  <div v-else-if="blk.kind === 'group'" class="split-en-group">
+                    <SplitFigureCard
+                      v-for="c in blk.cards"
+                      :key="c.id"
+                      :card="c"
+                      language="en"
+                      :article-id="article.id"
+                      :locked="showAgentOverlay"
+                    />
+                    <p v-if="blk.afterEn" class="split-after-caption">{{ blk.afterEn }}</p>
+                  </div>
+
+                  <EnglishTableEditor
+                    v-else-if="blk.kind === 'table'"
+                    :article-id="article.id"
+                    :node-id="blk.id"
+                    :headers="blk.headers"
+                    :rows="blk.rows"
+                    :headers-en="blk.headersEn"
+                    :rows-en="blk.rowsEn"
+                    :en-source-hash="blk.enSourceHash"
+                    :en-needs-review="blk.enNeedsReview"
+                    :locked="showAgentOverlay"
+                    :is-flashing="
+                      Boolean(flashingTarget && flashingTarget.lang === 'en' && flashingTarget.kind === 'table' && flashingTarget.id === blk.id)
+                    "
+                  />
+
+                  <EnglishListEditor
+                    v-else-if="blk.kind === 'list'"
+                    :article-id="article.id"
+                    :node-id="blk.id"
+                    :list-type="blk.listType"
+                    :start="blk.start"
+                    :zh-matrix="blk.zhMatrix"
+                    :en-items="blk.enItems"
+                    :en-source-hash="blk.enSourceHash"
+                    :en-needs-review="blk.enNeedsReview"
+                    :complex-reason="blk.complexReason"
+                    :locked="showAgentOverlay"
+                    :is-flashing="
+                      Boolean(flashingTarget && flashingTarget.lang === 'en' && flashingTarget.kind === 'list' && flashingTarget.id === blk.id)
+                    "
+                  />
+
+                  <EnglishOriginalImagePanel
+                    v-else-if="blk.kind === 'orig'"
+                    :article-id="article.id"
+                    :node-id="blk.id"
+                    :asset-id="blk.assetId"
+                    :en-asset-id="blk.enAssetId"
+                    :en-policy="blk.enPolicy"
+                    :en-steps="blk.enSteps"
+                    :caption-zh="blk.captionZh"
+                    :caption-en="blk.captionEn"
+                    :source-language="blk.sourceLanguage"
+                    :locked="showAgentOverlay"
+                    :is-flashing="
+                      Boolean(flashingTarget && flashingTarget.lang === 'en' && flashingTarget.kind === 'orig' && flashingTarget.id === blk.id)
+                    "
+                  />
+
+                  <div v-else-if="blk.kind === 'code'" class="split-en-code-mirror">
+                    <div class="row split-en-code-head">
+                      <span>{{ (blk.language || "CODE").toUpperCase() }} · 同源只读</span>
+                    </div>
+                    <pre class="tt-code-block" :data-lang="(blk.language || 'CODE').toUpperCase()"><code>{{ blk.codeText }}</code></pre>
+                  </div>
+
+                  <hr v-else-if="blk.kind === 'hr'" class="split-en-hr" />
+                </template>
+              </div>
+            </section>
           </div>
         </div>
 
@@ -2815,6 +4409,14 @@ watch(
         <div class="row pane-bar">
           <AppIcon name="phone" />
           <strong>手机预览</strong>
+          <span
+            v-if="readingLayout === 'paired'"
+            class="orig-en-badge"
+            style="font-size: 11px"
+            title="该稿件创建于历史逐段对照版式，保持原有逐段编辑、双语图与推送流程不变"
+          >
+            历史逐段稿
+          </span>
           <i class="spacer" />
           <span
             v-if="isAiRunning"
@@ -2845,7 +4447,8 @@ watch(
               <div class="phone-article">
                 <div class="phone-article-header">
                   <h1>{{ titleInput }}</h1>
-                  <p v-if="titleEnInput" class="en-sub">{{ titleEnInput }}</p>
+                  <p v-if="titleEnInput && readingLayout === 'paired'" class="en-sub">{{ titleEnInput }}</p>
+                  <p v-else-if="readingLayout === 'zh_then_en'" class="en-sub">文末附完整英文版 · Full English Version Below</p>
                   <button
                     type="button"
                     class="byline byline-editable"
@@ -2880,11 +4483,13 @@ watch(
       :all-cards="allActiveCards"
       :article-id="article.id"
       :revision="article.revision"
+      :reading-layout="readingLayout"
+      :initial-image-language="drawImageLanguage"
       @close="handleCloseDrawDrawer"
       @updated="(a) => applyArticleState(a, false)"
       @restored="handleRestoredInDrawer"
-      @switch-card="(c) => (drawCardId = c.id)"
-      @generate-image="(c, p) => triggerCardImageGen(c, p)"
+      @switch-card="(c, lang) => { drawImageLanguage = c.isCover || readingLayout !== 'zh_then_en' ? 'bilingual' : (lang || 'zh'); drawCardId = c.id; }"
+      @generate-image="(c, p, lang) => triggerCardImageGen(c, p, lang)"
       @revise-card="handleReviseCard"
     />
     </Transition>
@@ -2940,7 +4545,8 @@ watch(
         @close="showPreflight = false"
         @updated="(a) => applyArticleState(a, false)"
         @open-draw="handlePreflightOpenDraw"
-        @locate-card="(cid) => { showPreflight = false; locateInEditor(cid); }"
+        @locate-card="(cid, lang) => { showPreflight = false; locateInEditor(cid, true, lang); }"
+        @locate-node="locateOriginalImageNode"
         @focus-editor="handlePreflightFocusEditor"
       />
     </Transition>

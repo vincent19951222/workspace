@@ -322,7 +322,7 @@ MSH|^~\\&|LIS|HOSP|HIS|HOSP|20261201091500||ORU^R01|MSG001|P|2.4
 
 顺着竖线往右数，碰到空位也占编号。
 """
-    art = client.post("/api/articles", json={"text": md}).json()
+    art = client.post("/api/articles", json={"text": md, "readingLayout": "paired"}).json()
     aid = art["id"]
 
     # 2. 同步执行无人值守全流程
@@ -457,7 +457,7 @@ def test_section_failure_single_retry_user_edit_guard_and_restore_invalidation(
 
 第二节原始中文内容。
 """
-    art = client.post("/api/articles", json={"text": md}).json()
+    art = client.post("/api/articles", json={"text": md, "readingLayout": "paired"}).json()
     aid = art["id"]
 
     # 第 2 节首次 504 失败 -> 第 1 节成功落盘，任务暂停在 partial_failed，不启动全文规划
@@ -777,7 +777,7 @@ def test_long_paragraph_split_and_ratio_guardrail(
     para_c = "医院纯内网离线环境既没有外网软件源也经常缺少常用命令行排障工具现场工程师需要提前把诊断脚本与离线安装包过完杀毒机再导入。" * 2
     para_d = "医疗大模型落地到电子病历质控和临床科研取数时最容易在口径去重与退费过滤上踩坑必须由工程师把表结构约束和边界条件补齐进去。" * 2
     md = f"# 拆段与五五开配图测试\n\n{para_a}\n\n{para_b}\n\n{para_c}\n\n{para_d}\n"
-    art = client.post("/api/articles", json={"text": md}).json()
+    art = client.post("/api/articles", json={"text": md, "readingLayout": "paired"}).json()
     aid = art["id"]
 
     job = app.state.job_runner.start_auto_layout(aid, run_async=False)
@@ -839,7 +839,7 @@ def test_card_suggest_switches_card_rule_for_comic_feedback(
         )
 
     client, _app = _make_mock_env(tmp_path, monkeypatch, handler)
-    art = client.post("/api/articles", json={"text": "# 机房排障\n\n机房接口、存储、离线工具和安全红线。\n"}).json()
+    art = client.post("/api/articles", json={"text": "# 机房排障\n\n机房接口、存储、离线工具和安全红线。\n", "readingLayout": "paired"}).json()
     aid = art["id"]
     pair_id = art["document"]["content"][0]["attrs"]["pairId"]
     grp_res = client.post(

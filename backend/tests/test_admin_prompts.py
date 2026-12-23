@@ -71,10 +71,12 @@ def test_admin_prompts_require_admin_auth(tmp_path: Path, monkeypatch: pytest.Mo
     res = client.get("/api/admin/prompts")
     assert res.status_code == 200
     data = res.json()
-    assert data["totalCount"] == 14
+    assert data["totalCount"] == 16
     assert data["customizedCount"] == 0
     keys = [item["key"] for item in data["items"]]
     assert keys[:7] == ["system", "section_refine", "prose_fix", "full_plan", "plan_review", "card_prompt", "card_revise"]
+    assert "card_prompt_split" in keys
+    assert "card_revise_split" in keys
     assert "card_rule_cover" in keys
     assert "card_rule_comic" in keys
 
@@ -236,17 +238,21 @@ def test_pipeline_uses_admin_prompt_overrides_immediately(
 
     art = client.post(
         "/api/articles",
-        json={"text": "# 接口排查记录\n\n核对报文字段时，空字段也要数位置，否则后面整行都会错位。"},
+        json={"text": "# 接口排查记录\n\n核对报文字段时，空字段也要数位置，否则后面整行都会错位。", "readingLayout": "paired"},
     ).json()
     job = client.post(f"/api/articles/{art['id']}/auto-layout").json()
 
-    deadline = time.time() + 10
-    while time.time() < deadline:
+    deadline = time.monotonic() + 30.0
+    last_st: dict[str, Any] | None = None
+    while time.monotonic() < deadline:
         st = client.get(f"/api/jobs/{job['id']}").json()
+        last_st = st
         if st["status"] in {"completed", "partial_failed", "cancelled"}:
             assert st["status"] == "completed", st
             break
         time.sleep(0.05)
+    else:
+        pytest.fail(f"auto-layout job {job['id']} did not finish within 30s; last status={last_st}")
 
     assert any("[CUSTOM_SYSTEM_MARKER]" in txt for txt in seen_instructions.get("section_refine", []))
     assert any("[CUSTOM_SYSTEM_MARKER]" in txt for txt in seen_instructions.get("full_plan", []))
@@ -254,3 +260,145 @@ def test_pipeline_uses_admin_prompt_overrides_immediately(
         "[CUSTOM_SYSTEM_MARKER]" in txt and "[CUSTOM_COVER_RULE_MARKER]" in txt
         for txt in seen_instructions.get("card_prompt", [])
     )
+
+
+def test_split_pipeline_uses_split_prompt_and_cover_rule(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """默认新建的先中后英稿：正文卡只命中 card_prompt_split（不受旧 system/card_prompt 覆盖污染），封面仍命中原封面规则。"""
+    seen_instructions: dict[str, list[str]] = {}
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        body = json.loads(req.content.decode("utf-8"))
+        schema_name = body["text"]["format"].get("name", "json_object")
+        seen_instructions.setdefault(schema_name, []).append(body["instructions"])
+        payload = json.loads(body["input"][0]["content"][0]["text"])
+
+        if schema_name == "section_refine":
+            blocks = [
+                {"sourceIds": [b["id"]], "kind": b["kind"], "zh": b["zh"], "en": "Check MSH-9 latency 0.50 ms.", "translated": True}
+                for b in payload["blocks"]
+            ]
+            return _responses_ok({"titleZh": "接口排查记录", "titleEn": "Interface Check", "blocks": blocks, "warnings": []})
+        if schema_name == "full_plan":
+            first_pair = payload["paragraphs"][0]["id"]
+            return _responses_ok(
+                {
+                    "cover": {"type": "cover", "goal": "展示日志排查", "roles": ["robot"], "copy": [["读懂接口日志", "Reading interface logs"]]},
+                    "groups": [
+                        {
+                            "sourceIds": [first_pair],
+                            "after": ["核对字段顺序。", "Check field order."],
+                            "cards": [
+                                {
+                                    "type": "info",
+                                    "name": "字段定位卡",
+                                    "goal": "解释 MSH-9 耗时",
+                                    "roles": ["robot"],
+                                    "copy": [["查 MSH-9 耗时 0.50 ms", "Check MSH-9 latency 0.50 ms"]],
+                                }
+                            ],
+                        }
+                    ],
+                    "warnings": [],
+                }
+            )
+        if schema_name == "card_prompt":
+            assert payload["card"]["type"] == "cover"
+            return _responses_ok(
+                {
+                    "summary": "封面示意",
+                    "captionZh": "封面",
+                    "captionEn": "Cover",
+                    "ratio": "16:9",
+                    "refIds": ["robot"],
+                    "copy": [["读懂接口日志", "Reading interface logs"]],
+                    "prompt": "暖白底细线手绘封面，小机器人站在工作台前。",
+                    "splitNeeded": False,
+                    "splitReason": "",
+                    "warnings": [],
+                }
+            )
+        if schema_name == "card_prompt_split":
+            src_pair = payload["source"][0]
+            pid = src_pair["pairId"]
+            return _responses_ok(
+                {
+                    "blueprint": {
+                        "cardType": payload["cardType"],
+                        "visualMode": payload["visualMode"],
+                        "ratio": payload["locks"]["ratio"],
+                        "refIds": payload["locks"]["refIds"],
+                        "facts": [
+                            {
+                                "id": "F1",
+                                "sourcePairId": pid,
+                                "sourceQuote": "核对 MSH-9 耗时 0.50 ms",
+                                "claimZh": "核对 MSH-9 耗时 0.50 ms",
+                                "claimEn": "Check MSH-9 latency 0.50 ms",
+                                "quantities": [{"value": "0.50", "unit": "ms"}],
+                                "fieldNames": ["MSH-9"],
+                            }
+                        ],
+                        "steps": ["F1"],
+                        "exceptions": [],
+                        "panels": [],
+                    },
+                    "copyZh": [{"factId": "F1", "text": "查 MSH-9 耗时 0.50 ms"}],
+                    "copyEn": [{"factId": "F1", "text": "Check MSH-9 latency 0.50 ms"}],
+                    "promptZh": '画幅 2:3 竖版\n小机器人指向 MSH-9 耗时 0.50 ms。\n文案=["查 MSH-9 耗时 0.50 ms"]',
+                    "promptEn": 'Canvas 2:3 portrait\nSmall robot points to MSH-9 latency 0.50 ms.\nCopy=["Check MSH-9 latency 0.50 ms"]',
+                }
+            )
+        return _responses_ok({"ok": True})
+
+    client, _ = _make_test_app(tmp_path, monkeypatch, handler=handler)
+    assert client.post("/api/auth/admin/login", json={"passcode": "admin-prompt-secret"}).status_code == 200
+    assert (
+        client.put(
+            "/api/admin/prompts/system",
+            json={"content": (PROMPTS_DIR / "system.txt").read_text(encoding="utf-8") + "\n[CUSTOM_SYSTEM_MARKER]"},
+        ).status_code
+        == 200
+    )
+    assert (
+        client.put(
+            "/api/admin/prompts/card_rule_cover",
+            json={"content": "2.35:1 头图，[CUSTOM_COVER_RULE_MARKER]，留足安全区。"},
+        ).status_code
+        == 200
+    )
+    assert (
+        client.put(
+            "/api/admin/prompts/card_prompt_split",
+            json={"content": (PROMPTS_DIR / "card_prompt_split.txt").read_text(encoding="utf-8") + "\n[CUSTOM_SPLIT_MARKER]"},
+        ).status_code
+        == 200
+    )
+
+    art = client.post(
+        "/api/articles",
+        json={"text": "# 接口排查记录\n\n核对 MSH-9 耗时 0.50 ms，确认字段位置不错位。"},
+    ).json()
+    assert art["readingLayout"] == "zh_then_en"
+    job = client.post(f"/api/articles/{art['id']}/auto-layout").json()
+
+    deadline = time.monotonic() + 30.0
+    last_st: dict[str, Any] | None = None
+    while time.monotonic() < deadline:
+        st = client.get(f"/api/jobs/{job['id']}").json()
+        last_st = st
+        if st["status"] in {"completed", "partial_failed", "cancelled"}:
+            assert st["status"] == "completed", st
+            break
+        time.sleep(0.05)
+    else:
+        pytest.fail(f"split auto-layout job {job['id']} did not finish within 30s; last status={last_st}")
+
+    # 封面走旧 card_prompt + system + card_rule_cover；正文卡仅走 card_prompt_split 且不受 system 污染
+    assert len(seen_instructions.get("card_prompt", [])) == 1
+    assert "[CUSTOM_SYSTEM_MARKER]" in seen_instructions["card_prompt"][0]
+    assert "[CUSTOM_COVER_RULE_MARKER]" in seen_instructions["card_prompt"][0]
+    assert len(seen_instructions.get("card_prompt_split", [])) == 1
+    assert "[CUSTOM_SPLIT_MARKER]" in seen_instructions["card_prompt_split"][0]
+    assert "[CUSTOM_SYSTEM_MARKER]" not in seen_instructions["card_prompt_split"][0]

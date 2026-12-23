@@ -20,6 +20,7 @@ SAMPLES_ROOT = ASSETS_BUNDLE_ROOT / "samples"
 VENDOR_ROOT = BACKEND_ROOT / "vendor"
 PUBLISH_VENDOR_ROOT = VENDOR_ROOT / "wechat_publish"
 CHECK_PROSE_VENDOR_SCRIPT = VENDOR_ROOT / "check_prose.py"
+MAX_PUBLISH_HTML_BYTES = 1_000_000
 
 # IP 素材白名单：仅允许访问登记在册的角色与设定图，禁止任意路径遍历
 IP_ASSET_WHITELIST: dict[str, dict[str, str]] = {

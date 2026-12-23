@@ -17,6 +17,18 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal
 
+from ..ai.split_spec import (
+    SplitValidationError,
+    apply_translated_list_matrix,
+    compute_card_source_hash,
+    compute_list_source_hash,
+    compute_table_source_hash,
+    extract_source_pairs_projection,
+    inspect_list_shape,
+    is_valid_list_en_items,
+    is_valid_stored_fact_manifest,
+    resolve_locked_refs,
+)
 from ..config import IP_ASSET_WHITELIST
 
 RenderMode = Literal["preview", "publish", "bundle"]
@@ -41,6 +53,7 @@ class RenderBlock:
         "list",
         "table",
         "image",
+        "en_steps",
         "placeholder",
         "hr",
     ]
@@ -48,6 +61,10 @@ class RenderBlock:
     note_kind: str = ""
     level: int = 2
     role: Literal["zh", "en", "none"] = "none"
+    section_target: Literal["both", "zh", "en"] = "both"
+    lang_hint: Literal["zh", "en", "both", "neutral"] = "neutral"
+    image_language: Literal["bilingual", "zh", "en"] = "bilingual"
+    en_steps_text: str = ""
     inline_nodes: list[dict[str, Any]] = field(default_factory=list)
     zh_inline: list[dict[str, Any]] = field(default_factory=list)
     en_inline: list[dict[str, Any]] = field(default_factory=list)
@@ -86,6 +103,13 @@ class SerializedArticle:
     plain_text: str
     bundle_images: dict[str, Path] = field(default_factory=dict)
     signature_id: str = "manuals"
+    title_zh: str = ""
+    title_en: str = ""
+    reading_layout: str = "paired"
+    clean_markdown_zh: str = ""
+    clean_markdown_en: str = ""
+    prompts_markdown_zh: str = ""
+    prompts_markdown_en: str = ""
 
 
 def inline_nodes_to_markdown(nodes: list[dict[str, Any]] | None) -> str:
@@ -143,12 +167,64 @@ def _asset_ext(mime_type: str) -> str:
     return ".png" if mime_type == "image/png" else ".jpg"
 
 
-def _slug_filename(card: dict[str, Any], asset: dict[str, Any]) -> str:
+def _has_cjk(text: str) -> bool:
+    return bool(re.search(r"[\u4e00-\u9fff]", text or ""))
+
+
+def _is_valid_en_table(
+    headers: list[str],
+    rows: list[list[str]],
+    headers_en_raw: Any,
+    rows_en_raw: Any,
+) -> bool:
+    if not (
+        isinstance(headers_en_raw, list)
+        and isinstance(rows_en_raw, list)
+        and len(headers_en_raw) == len(headers)
+        and len(rows_en_raw) == len(rows)
+    ):
+        return False
+    for zh_h, en_h in zip(headers, headers_en_raw):
+        if not isinstance(en_h, str):
+            return False
+        if zh_h.strip() and not en_h.strip():
+            return False
+    for zh_row, en_row in zip(rows, rows_en_raw):
+        if not isinstance(en_row, list) or len(en_row) != len(headers):
+            return False
+        for zh_cell, en_cell in zip(zh_row, en_row):
+            if not isinstance(en_cell, str):
+                return False
+            if zh_cell.strip() and not en_cell.strip():
+                return False
+    return True
+
+
+def _slug_filename(card: dict[str, Any], asset: dict[str, Any], *, image_language: str = "bilingual") -> str:
     ext = _asset_ext(asset.get("mime_type", "image/png"))
     if card.get("is_cover"):
         return f"cover{ext}"
     short_id = str(card["id"]).replace("card_", "")[:6]
+    if image_language in {"zh", "en"}:
+        return f"fig-{short_id}-{image_language}{ext}"
     return f"fig-{short_id}{ext}"
+
+
+def _lookup_latest_gen(
+    latest_generations: dict[Any, dict[str, Any]] | None,
+    card_id: str,
+    image_language: str,
+) -> dict[str, Any] | None:
+    if not latest_generations:
+        return None
+    hit = latest_generations.get((card_id, image_language))
+    if hit is not None:
+        return hit
+    if image_language == "bilingual":
+        legacy = latest_generations.get(card_id)
+        if isinstance(legacy, dict) and legacy.get("imageLanguage", "bilingual") == "bilingual":
+            return legacy
+    return None
 
 
 def _format_caption(zh: str, en: str) -> str:
@@ -177,34 +253,41 @@ def _make_hit_image_fence(card: dict[str, Any], source_pair_ids: list[str], file
 
 def _card_unresolved_meta(
     card: dict[str, Any],
-    latest_generations: dict[str, dict[str, Any]] | None,
+    latest_generations: dict[Any, dict[str, Any]] | None,
     *,
     is_cover: bool,
+    image_language: str = "bilingual",
+    variant: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    gen = (latest_generations or {}).get(card["id"])
+    gen = _lookup_latest_gen(latest_generations, card["id"], image_language)
     gen_st = str(gen.get("status") or "") if isinstance(gen, dict) else ""
     gen_asset = gen.get("asset") if isinstance(gen, dict) else None
     has_pending = bool(isinstance(gen, dict) and gen.get("isPendingAdopt") and gen_asset)
     is_generating = gen_st in {"queued", "running"}
     latest_gen_failed = gen_st == "failed" and not has_pending
-    has_prompt = bool((card.get("prompt") or "").strip())
-    card_name = (card.get("name") or "").strip() or ("公众号封面" if is_cover else f"图 {int(card.get('card_number') or 0):02d}")
+    target_state = (variant.get("state") if variant else "pending") if image_language in {"zh", "en"} else card["state"]
+    target_prompt = (variant.get("prompt") if variant else "") if image_language in {"zh", "en"} else card.get("prompt")
+    has_prompt = bool((target_prompt or "").strip())
+    base_name = (card.get("name") or "").strip() or ("公众号封面" if is_cover else f"图 {int(card.get('card_number') or 0):02d}")
+    lang_suffix = "（中文版）" if image_language == "zh" else ("（英文版）" if image_language == "en" else "")
+    card_name = f"{base_name}{lang_suffix}"
 
     if has_pending:
-        reason = "新封面已生成，待核对采用" if is_cover else "新图已生成，待核对采用"
+        reason = "新封面已生成，待核对采用" if is_cover else f"新图{lang_suffix}已生成，待核对采用"
     elif is_generating:
-        reason = "封面正在生成中" if is_cover else "配图正在生成中"
-    elif card["state"] == "stale":
-        reason = "封面方案已修改，待核对变更" if is_cover else "设计已修改，待核对变更"
-    elif card["state"] == "failed":
-        reason = "封面提示词生成失败" if is_cover else "提示词生成失败"
+        reason = "封面正在生成中" if is_cover else f"配图{lang_suffix}正在生成中"
+    elif target_state == "stale":
+        reason = "封面方案已修改，待核对变更" if is_cover else f"设计{lang_suffix}已修改，待核对变更"
+    elif target_state == "failed":
+        reason = "封面提示词生成失败" if is_cover else f"提示词{lang_suffix}生成失败"
     elif latest_gen_failed:
-        reason = "封面 AI 生图失败" if is_cover else "AI 生图失败"
+        reason = "封面 AI 生图失败" if is_cover else f"AI 生图{lang_suffix}失败"
     else:
-        reason = "尚未生成或上传封面" if is_cover else "尚未生成或上传成图"
+        reason = "尚未生成或上传封面" if is_cover else f"尚未生成或上传{lang_suffix or '成图'}"
 
     return {
         "cardName": card_name,
+        "imageLanguage": image_language,
         "hasPendingCandidate": has_pending,
         "isGenerating": is_generating,
         "latestGenFailed": latest_gen_failed,
@@ -238,7 +321,9 @@ def serialize_article(
     assets: dict[str, dict[str, Any]],
     assets_dir: Path,
     mode: RenderMode = "preview",
-    latest_generations: dict[str, dict[str, Any]] | None = None,
+    latest_generations: dict[Any, dict[str, Any]] | None = None,
+    card_variants: dict[str, dict[str, dict[str, Any]]] | None = None,
+    reading_layout: str | None = None,
 ) -> SerializedArticle:
     document = article["document"]
     if not isinstance(document, dict) or document.get("type") != "doc":
@@ -247,6 +332,12 @@ def serialize_article(
     content = document.get("content")
     if not isinstance(content, list):
         raise SerializationError("doc", "文档缺少 content 节点数组。")
+
+    effective_layout = reading_layout or str(article.get("reading_layout") or "paired")
+    if effective_layout not in {"paired", "zh_then_en"}:
+        effective_layout = "paired"
+    is_split = effective_layout == "zh_then_en"
+    variants_map = card_variants or {}
 
     title_zh = article["title"].strip()
     title_en = (article.get("title_en") or "").strip()
@@ -262,6 +353,8 @@ def serialize_article(
     h1_line = f"# {title_zh} · {title_en}" if title_en else f"# {title_zh}"
 
     clean_parts: list[str] = [h1_line]
+    clean_zh_parts: list[str] = [f"# {title_zh}"]
+    clean_en_parts: list[str] = [f"# {title_en}" if title_en else "# [English translation pending]"]
     work_parts: list[str] = [h1_line]
     render_blocks: list[RenderBlock] = []
     role_map: list[dict[str, str]] = []
@@ -269,6 +362,16 @@ def serialize_article(
     plain_chunks: list[str] = []
     bundle_images: dict[str, Path] = {}
     has_bilingual = bool(title_en)
+
+    if is_split and title_zh and not title_en:
+        unresolved.append(
+            {
+                "kind": "english_translation_missing",
+                "nodeId": "title",
+                "nodeType": "title",
+                "reason": "文章缺少英文标题（titleEn），先中后英模式下需补齐后方可送稿",
+            }
+        )
 
     # 先检查独立封面状态（封面不插入正文，但需要进入未决列表和导出包）
     cover_card_id = article.get("cover_card_id")
@@ -335,43 +438,76 @@ def serialize_article(
                 q_md = prefix + "> " + zh_md.replace("\n", "\n> ") + "\n>\n> " + en_md.replace("\n", "\n> ")
                 clean_parts.append(q_md)
                 work_parts.append(q_md)
+                clean_zh_parts.append(prefix + "> " + zh_md.replace("\n", "\n> "))
+                clean_en_parts.append(prefix + "> " + en_md.replace("\n", "\n> "))
                 sub = [
-                    RenderBlock(kind="paragraph", node_id=f"{pair_id}:zh", role="zh", inline_nodes=zh_inline),
-                    RenderBlock(kind="paragraph", node_id=f"{pair_id}:en", role="en", inline_nodes=en_inline),
+                    RenderBlock(kind="paragraph", node_id=f"{pair_id}:zh", role="zh", section_target="zh", lang_hint="zh", inline_nodes=zh_inline),
+                    RenderBlock(kind="paragraph", node_id=f"{pair_id}:en", role="en", section_target="en", lang_hint="en", inline_nodes=en_inline),
                 ]
                 role_map.append({"nodeId": f"{pair_id}:zh", "role": "zh"})
                 role_map.append({"nodeId": f"{pair_id}:en", "role": "en"})
-                render_blocks.append(RenderBlock(kind="blockquote", node_id=pair_id, note_kind=tag if marker else "", sub_blocks=sub))
+                render_blocks.append(RenderBlock(kind="blockquote", node_id=pair_id, note_kind=tag if marker else "", section_target="both", lang_hint="both", sub_blocks=sub))
             else:
                 only_md = zh_md or en_md
                 only_inline = zh_inline if zh_md else en_inline
+                only_lang: Literal["zh", "en"] = "zh" if zh_md else "en"
                 q_md = prefix + "> " + only_md.replace("\n", "\n> ")
                 clean_parts.append(q_md)
                 work_parts.append(q_md)
-                sub = [RenderBlock(kind="paragraph", node_id=pair_id, role="none", inline_nodes=only_inline)]
+                if only_lang == "zh":
+                    clean_zh_parts.append(q_md)
+                    if is_split:
+                        node_label = {"blockquote": "引用", "elder": "老师傅手记", "robot": "小机器人问"}.get(tag, "引用块")
+                        unresolved.append(
+                            {
+                                "kind": "english_translation_missing",
+                                "nodeId": pair_id,
+                                "nodeType": tag,
+                                "reason": f"{node_label}「{inline_nodes_to_plain(zh_inline)[:24]}」缺少英文译文，先中后英模式下需补齐后方可送稿",
+                            }
+                        )
+                else:
+                    clean_en_parts.append(q_md)
+                sub = [RenderBlock(kind="paragraph", node_id=pair_id, role="none", section_target=only_lang, lang_hint=only_lang, inline_nodes=only_inline)]
                 role_map.append({"nodeId": pair_id, "role": "none"})
-                render_blocks.append(RenderBlock(kind="blockquote", node_id=pair_id, note_kind=tag if marker else "", sub_blocks=sub))
+                render_blocks.append(RenderBlock(kind="blockquote", node_id=pair_id, note_kind=tag if marker else "", section_target=only_lang if is_split else "both", lang_hint=only_lang, sub_blocks=sub))
         else:
             if en_ready and zh_md:
                 clean_parts.append(zh_md)
                 clean_parts.append(en_md)
                 work_parts.append(zh_md)
                 work_parts.append(en_md)
+                clean_zh_parts.append(zh_md)
+                clean_en_parts.append(en_md)
                 render_blocks.append(
-                    RenderBlock(kind="paragraph", node_id=f"{pair_id}:zh", role="zh", inline_nodes=zh_inline)
+                    RenderBlock(kind="paragraph", node_id=f"{pair_id}:zh", role="zh", section_target="zh", lang_hint="zh", inline_nodes=zh_inline)
                 )
                 render_blocks.append(
-                    RenderBlock(kind="paragraph", node_id=f"{pair_id}:en", role="en", inline_nodes=en_inline)
+                    RenderBlock(kind="paragraph", node_id=f"{pair_id}:en", role="en", section_target="en", lang_hint="en", inline_nodes=en_inline)
                 )
                 role_map.append({"nodeId": f"{pair_id}:zh", "role": "zh"})
                 role_map.append({"nodeId": f"{pair_id}:en", "role": "en"})
             else:
                 only_md = zh_md or en_md
                 only_inline = zh_inline if zh_md else en_inline
+                only_lang = "zh" if zh_md else "en"
                 clean_parts.append(only_md)
                 work_parts.append(only_md)
+                if only_lang == "zh":
+                    clean_zh_parts.append(only_md)
+                    if is_split:
+                        unresolved.append(
+                            {
+                                "kind": "english_translation_missing",
+                                "nodeId": pair_id,
+                                "nodeType": "p",
+                                "reason": f"正文段落「{inline_nodes_to_plain(zh_inline)[:24]}」缺少英文译文，先中后英模式下需补齐后方可送稿",
+                            }
+                        )
+                else:
+                    clean_en_parts.append(only_md)
                 render_blocks.append(
-                    RenderBlock(kind="paragraph", node_id=pair_id, role="none", inline_nodes=only_inline)
+                    RenderBlock(kind="paragraph", node_id=pair_id, role="none", section_target=only_lang if is_split else "both", lang_hint=only_lang, inline_nodes=only_inline)
                 )
                 role_map.append({"nodeId": pair_id, "role": "none"})
 
@@ -398,6 +534,19 @@ def serialize_article(
             heading_md = f"{hashes} {zh_md} // {en_md}" if en_ready else f"{hashes} {zh_md}"
             clean_parts.append(heading_md)
             work_parts.append(heading_md)
+            clean_zh_parts.append(f"{hashes} {zh_md}")
+            if en_ready:
+                clean_en_parts.append(f"{hashes} {en_md}")
+            elif is_split and zh_md:
+                clean_en_parts.append(f"{hashes} [English translation pending]")
+                unresolved.append(
+                    {
+                        "kind": "english_translation_missing",
+                        "nodeId": node_id,
+                        "nodeType": "heading",
+                        "reason": f"章节标题「{inline_nodes_to_plain(zh_inline)[:24]}」缺少英文译文，先中后英模式下需补齐后方可送稿",
+                    }
+                )
             plain_chunks.append(inline_nodes_to_plain(zh_inline))
             render_blocks.append(
                 RenderBlock(
@@ -421,6 +570,8 @@ def serialize_article(
             fence_md = f"```{lang}\n{code_text}\n```"
             clean_parts.append(fence_md)
             work_parts.append(fence_md)
+            clean_zh_parts.append(fence_md)
+            clean_en_parts.append(fence_md)
             render_blocks.append(
                 RenderBlock(kind="code", node_id=node_id, language=lang, code_text=code_text)
             )
@@ -429,21 +580,111 @@ def serialize_article(
         if ntype in {"bulletList", "orderedList"}:
             ordered = ntype == "orderedList"
             start = int(attrs.get("start") or 1)
+            node_id = str(attrs.get("id") or f"list_{len(render_blocks)}")
+            ok_list_shape, list_shape_reason = inspect_list_shape(node)
             items_inline: list[list[dict[str, Any]]] = []
             md_lines: list[str] = []
+            list_has_cjk = False
             for idx, li in enumerate(node.get("content") or []):
                 p_node = next((c for c in (li.get("content") or []) if c.get("type") == "paragraph"), None)
                 inlines = (p_node.get("content") or []) if p_node else []
                 items_inline.append(inlines)
+                plain_item = inline_nodes_to_plain(inlines)
+                if _has_cjk(plain_item):
+                    list_has_cjk = True
                 prefix = f"{start + idx}. " if ordered else "- "
                 md_lines.append(prefix + inline_nodes_to_markdown(inlines).strip())
-                plain_chunks.append(inline_nodes_to_plain(inlines))
+                plain_chunks.append(plain_item)
             list_md = "\n".join(md_lines)
             clean_parts.append(list_md)
             work_parts.append(list_md)
-            render_blocks.append(
-                RenderBlock(kind="list", ordered=ordered, start=start, list_items=items_inline)
-            )
+            clean_zh_parts.append(list_md)
+            if not is_split:
+                render_blocks.append(
+                    RenderBlock(kind="list", node_id=node_id, ordered=ordered, start=start, list_items=items_inline)
+                )
+            else:
+                render_blocks.append(
+                    RenderBlock(kind="list", node_id=f"{node_id}:zh", section_target="zh", lang_hint="zh", ordered=ordered, start=start, list_items=items_inline)
+                )
+                if not ok_list_shape:
+                    unresolved.append(
+                        {
+                            "kind": "list_en",
+                            "code": "UNSUPPORTED_LIST_SHAPE",
+                            "nodeId": node_id,
+                            "reason": list_shape_reason,
+                        }
+                    )
+                    if mode == "preview":
+                        render_blocks.append(
+                            RenderBlock(
+                                kind="placeholder",
+                                node_id=f"{node_id}:en",
+                                section_target="en",
+                                lang_hint="en",
+                                summary=list_shape_reason,
+                                status_label="列表结构待拆平",
+                            )
+                        )
+                    continue
+
+                cur_list_hash = compute_list_source_hash(node)
+                stored_list_hash = attrs.get("enSourceHash")
+                list_needs_review = bool(attrs.get("enNeedsReview"))
+                list_hash_stale = bool(stored_list_hash and stored_list_hash != cur_list_hash)
+                en_items_raw = attrs.get("enItems")
+                valid_en_items, list_invalid_reason = (
+                    is_valid_list_en_items(node, en_items_raw)
+                    if en_items_raw is not None
+                    else (False, "缺少英文译文")
+                )
+                if valid_en_items and not list_hash_stale and not list_needs_review:
+                    has_bilingual = True
+                    if all(isinstance(row, list) for row in en_items_raw):
+                        en_inlines = apply_translated_list_matrix(node, en_items_raw)
+                        en_md_lines = [
+                            (f"{start + idx}. " if ordered else "- ") + inline_nodes_to_markdown(inls).strip()
+                            for idx, inls in enumerate(en_inlines)
+                        ]
+                    else:
+                        en_inlines = [[{"type": "text", "text": str(it).strip()}] for it in en_items_raw]
+                        en_md_lines = [
+                            (f"{start + idx}. " if ordered else "- ") + str(it).strip()
+                            for idx, it in enumerate(en_items_raw)
+                        ]
+                    clean_en_parts.append("\n".join(en_md_lines))
+                    render_blocks.append(
+                        RenderBlock(kind="list", node_id=f"{node_id}:en", section_target="en", lang_hint="en", ordered=ordered, start=start, list_items=en_inlines)
+                    )
+                else:
+                    if list_hash_stale or list_needs_review:
+                        reason_txt = "正文列表源内容、链接或序号已变更，英文译文已过期，需重新核对确认后方可送稿"
+                        status_lbl = "英文列表待核对"
+                    elif not list_has_cjk and en_items_raw is None:
+                        reason_txt = "纯英文/中立列表在先中后英模式下也需显式确认英文副本后方可送稿"
+                        status_lbl = "待确认英文列表"
+                    else:
+                        reason_txt = f"正文列表英文译文未就绪（{list_invalid_reason}），先中后英模式下需补齐后方可送稿"
+                        status_lbl = "待补英文列表"
+                    unresolved.append(
+                        {
+                            "kind": "list_en",
+                            "nodeId": node_id,
+                            "reason": reason_txt,
+                        }
+                    )
+                    if mode == "preview":
+                        render_blocks.append(
+                            RenderBlock(
+                                kind="placeholder",
+                                node_id=f"{node_id}:en",
+                                section_target="en",
+                                lang_hint="en",
+                                summary=reason_txt,
+                                status_label=status_lbl,
+                            )
+                        )
             continue
 
         if ntype == "protectedTable":
@@ -467,15 +708,88 @@ def serialize_article(
             tbl_md = "\n".join(tbl_lines)
             clean_parts.append(tbl_md)
             work_parts.append(tbl_md)
-            render_blocks.append(
-                RenderBlock(
-                    kind="table",
-                    node_id=node_id,
-                    table_headers=headers,
-                    table_alignments=alignments,
-                    table_rows=rows,
+            clean_zh_parts.append(tbl_md)
+            if not is_split:
+                render_blocks.append(
+                    RenderBlock(
+                        kind="table",
+                        node_id=node_id,
+                        table_headers=headers,
+                        table_alignments=alignments,
+                        table_rows=rows,
+                    )
                 )
-            )
+            else:
+                render_blocks.append(
+                    RenderBlock(
+                        kind="table",
+                        node_id=f"{node_id}:zh",
+                        section_target="zh",
+                        lang_hint="zh",
+                        table_headers=headers,
+                        table_alignments=alignments,
+                        table_rows=rows,
+                    )
+                )
+                cur_tbl_hash = compute_table_source_hash(node)
+                stored_tbl_hash = attrs.get("enSourceHash")
+                tbl_needs_review = bool(attrs.get("enNeedsReview"))
+                tbl_hash_stale = bool(stored_tbl_hash and stored_tbl_hash != cur_tbl_hash)
+                headers_en_raw = attrs.get("headersEn")
+                rows_en_raw = attrs.get("rowsEn")
+                table_has_cjk = any(_has_cjk(h) for h in headers) or any(
+                    _has_cjk(cell) for row in rows for cell in row
+                )
+                valid_en_table = _is_valid_en_table(headers, rows, headers_en_raw, rows_en_raw)
+                if valid_en_table and not tbl_hash_stale and not tbl_needs_review:
+                    has_bilingual = True
+                    en_headers = [str(h) for h in headers_en_raw]
+                    en_rows = [[str(c) for c in r] for r in rows_en_raw]
+                    en_tbl_lines = [
+                        "| " + " | ".join(en_headers) + " |",
+                        "| " + " | ".join(sep) + " |",
+                        *("| " + " | ".join(r) + " |" for r in en_rows),
+                    ]
+                    clean_en_parts.append("\n".join(en_tbl_lines))
+                    render_blocks.append(
+                        RenderBlock(
+                            kind="table",
+                            node_id=f"{node_id}:en",
+                            section_target="en",
+                            lang_hint="en",
+                            table_headers=en_headers,
+                            table_alignments=alignments,
+                            table_rows=en_rows,
+                        )
+                    )
+                else:
+                    if tbl_hash_stale or tbl_needs_review:
+                        reason_txt = "受保护表格源内容已变更，英文译文已过期，需重新核对确认后方可送稿"
+                        status_lbl = "英文表格待核对"
+                    elif not table_has_cjk and headers_en_raw is None:
+                        reason_txt = "纯英文/中立表格在先中后英模式下也需显式确认英文副本后方可送稿"
+                        status_lbl = "待确认英文表格"
+                    else:
+                        reason_txt = "受保护表格缺少完整英文译文（headersEn/rowsEn），先中后英模式下需补齐后方可送稿"
+                        status_lbl = "待补英文表格"
+                    unresolved.append(
+                        {
+                            "kind": "table_en",
+                            "nodeId": node_id,
+                            "reason": reason_txt,
+                        }
+                    )
+                    if mode == "preview":
+                        render_blocks.append(
+                            RenderBlock(
+                                kind="placeholder",
+                                node_id=f"{node_id}:en",
+                                section_target="en",
+                                lang_hint="en",
+                                summary=reason_txt,
+                                status_label=status_lbl,
+                            )
+                        )
             continue
 
         if ntype == "originalImage":
@@ -484,23 +798,28 @@ def serialize_article(
             cap_zh = str(attrs.get("captionZh") or attrs.get("alt") or "")
             cap_en = str(attrs.get("captionEn") or "")
             caption = _format_caption(cap_zh, cap_en)
+            orig_img_src = ""
             if asset_id and asset_id in assets:
                 asset_row = assets[asset_id]
                 fname = f"orig-{node_id[:8]}{_asset_ext(asset_row['mime_type'])}"
-                img_src = resolve_image_src(node_id, asset_row, fname)
-                md_line = f"![{caption}]({img_src})"
+                orig_img_src = resolve_image_src(node_id, asset_row, fname)
+                md_line = f"![{caption}]({orig_img_src})"
                 clean_parts.append(md_line)
                 work_parts.append(md_line)
+                clean_zh_parts.append(f"![{cap_zh}]({orig_img_src})")
                 if cap_zh and cap_en:
                     has_bilingual = True
                 render_blocks.append(
                     RenderBlock(
                         kind="image",
                         node_id=node_id,
-                        image_src=img_src,
-                        image_alt=caption,
+                        section_target="zh" if is_split else "both",
+                        lang_hint="zh" if is_split else "both",
+                        image_language="zh" if is_split else "bilingual",
+                        image_src=orig_img_src,
+                        image_alt=cap_zh if is_split else caption,
                         caption_zh=cap_zh,
-                        caption_en=cap_en,
+                        caption_en="" if is_split else cap_en,
                     )
                 )
             else:
@@ -516,11 +835,133 @@ def serialize_article(
                     RenderBlock(
                         kind="placeholder",
                         node_id=node_id,
+                        section_target="zh" if is_split else "both",
+                        lang_hint="zh" if is_split else "both",
                         summary=f"原稿缺图：{attrs.get('src') or node_id}",
                         status_label="待补传原图",
                         ratio="16:9",
                     )
                 )
+            if is_split:
+                en_policy = str(attrs.get("enPolicy") or "pending")
+                en_asset_id = attrs.get("enAssetId")
+                en_steps = str(attrs.get("enSteps") or "").strip()
+                src_lang = str(attrs.get("sourceLanguage") or "unknown")
+                bound_src_aid = attrs.get("sourceAssetId")
+                bound_src_sha = str(attrs.get("sourceSha256") or "")
+                cur_src_sha = str(assets[asset_id].get("sha256") or "") if (asset_id and asset_id in assets) else ""
+                binding_stale = bool(
+                    (bound_src_aid and bound_src_aid != asset_id)
+                    or (bound_src_sha and cur_src_sha and bound_src_sha != cur_src_sha)
+                )
+                en_same_bytes = bool(
+                    en_policy == "en_screenshot"
+                    and en_asset_id
+                    and en_asset_id in assets
+                    and cur_src_sha
+                    and str(assets[en_asset_id].get("sha256") or "") == cur_src_sha
+                )
+                zh_ui_neutral_invalid = (en_policy == "neutral_reuse" and src_lang == "zh_ui")
+
+                if not binding_stale and not en_same_bytes and en_policy == "en_screenshot" and en_asset_id and en_asset_id in assets:
+                    en_asset_row = assets[en_asset_id]
+                    en_fname = f"orig-{node_id[:8]}-en{_asset_ext(en_asset_row['mime_type'])}"
+                    en_img_src = resolve_image_src(f"{node_id}:en", en_asset_row, en_fname)
+                    has_bilingual = True
+                    if cap_zh.strip() and not cap_en.strip():
+                        unresolved.append(
+                            {
+                                "kind": "original_image_caption_en",
+                                "nodeId": node_id,
+                                "src": str(attrs.get("src") or ""),
+                                "reason": f"原稿图片「{cap_zh[:24]}」缺少英文图注（captionEn），先中后英模式下需补齐后方可送稿",
+                            }
+                        )
+                    clean_en_parts.append(f"![{cap_en}]({en_img_src})")
+                    render_blocks.append(
+                        RenderBlock(
+                            kind="image",
+                            node_id=f"{node_id}:en",
+                            section_target="en",
+                            lang_hint="en",
+                            image_language="en",
+                            image_src=en_img_src,
+                            image_alt=cap_en,
+                            caption_zh="",
+                            caption_en=cap_en,
+                        )
+                    )
+                elif not binding_stale and not zh_ui_neutral_invalid and en_policy == "neutral_reuse" and orig_img_src:
+                    has_bilingual = True
+                    if cap_zh.strip() and not cap_en.strip():
+                        unresolved.append(
+                            {
+                                "kind": "original_image_caption_en",
+                                "nodeId": node_id,
+                                "src": str(attrs.get("src") or ""),
+                                "reason": f"原稿图片「{cap_zh[:24]}」缺少英文图注（captionEn），先中后英模式下需补齐后方可送稿",
+                            }
+                        )
+                    clean_en_parts.append(f"![{cap_en}]({orig_img_src})")
+                    render_blocks.append(
+                        RenderBlock(
+                            kind="image",
+                            node_id=f"{node_id}:en",
+                            section_target="en",
+                            lang_hint="en",
+                            image_language="en",
+                            image_src=orig_img_src,
+                            image_alt=cap_en,
+                            caption_zh="",
+                            caption_en=cap_en,
+                        )
+                    )
+                elif not binding_stale and en_policy == "en_steps" and en_steps:
+                    has_bilingual = True
+                    steps_md = f"**{cap_en}**\n\n{en_steps}" if cap_en.strip() else en_steps
+                    clean_en_parts.append(steps_md)
+                    render_blocks.append(
+                        RenderBlock(
+                            kind="en_steps",
+                            node_id=f"{node_id}:en",
+                            section_target="en",
+                            lang_hint="en",
+                            caption_en=cap_en,
+                            en_steps_text=en_steps,
+                        )
+                    )
+                else:
+                    if binding_stale:
+                        en_reason = f"原稿图片「{cap_zh or node_id}」已更换源图，英文版处置已失效，请重新配置"
+                    elif zh_ui_neutral_invalid:
+                        en_reason = f"原稿截图「{cap_zh or node_id}」已标记为含中文界面，禁止中立图复用，请上传英文截图或填写英文步骤"
+                    elif en_same_bytes:
+                        en_reason = f"原稿截图「{cap_zh or node_id}」的英文截图与中文原图字节完全一致，请上传独立英文截图或改用英文步骤"
+                    else:
+                        en_reason = f"原稿截图「{cap_zh or attrs.get('src') or node_id}」尚未配置英文版处理（请上传英文截图、填写英文步骤，或确认无字中立图复用）"
+                    unresolved.append(
+                        {
+                            "kind": "original_image_en",
+                            "code": "ORIGINAL_IMAGE_EN_REQUIRED",
+                            "nodeId": node_id,
+                            "src": str(attrs.get("src") or ""),
+                            "enPolicy": en_policy,
+                            "reason": en_reason,
+                        }
+                    )
+                    if mode == "preview":
+                        render_blocks.append(
+                            RenderBlock(
+                                kind="placeholder",
+                                node_id=f"{node_id}:en",
+                                section_target="en",
+                                lang_hint="en",
+                                image_language="en",
+                                summary=en_reason,
+                                status_label="待配置英文原图",
+                                ratio="16:9",
+                            )
+                        )
             continue
 
         if ntype == "figureGroupSlot":
@@ -532,12 +973,212 @@ def serialize_article(
             if not group_cards:
                 raise SerializationError(group_id, f"配图组 {group_id} 缺少关联卡片。")
 
+            if is_split:
+                for c in group_cards:
+                    c_vars = variants_map.get(c["id"]) or {}
+                    zh_v = c_vars.get("zh")
+                    zh_asset = assets.get(zh_v["asset_id"]) if (zh_v and zh_v.get("asset_id")) else None
+                    zh_fname = _slug_filename(c, zh_asset, image_language="zh") if zh_asset else f"fig-{str(c['id']).replace('card_', '')[:6]}-zh.png"
+                    work_parts.append(_make_hit_image_fence(c, group["source_pair_ids"], f"images/{zh_fname}"))
+
+                for lang in ("zh", "en"):
+                    for c in group_cards:
+                        c_vars = variants_map.get(c["id"]) or {}
+                        v = c_vars.get(lang)
+                        v_state = str(v["state"]) if v else "pending"
+                        v_asset = assets.get(v["asset_id"]) if (v and v.get("asset_id")) else None
+                        card_spv = int(c.get("shared_plan_version") or 1)
+                        v_spv = int(v.get("shared_plan_version") or 1) if v else 0
+                        asset_spv = int(v_asset.get("shared_plan_version") or 1) if v_asset else 0
+                        is_shared_stale = bool(
+                            v and v_state == "adopted" and v_asset and (v_spv < card_spv or asset_spv < card_spv)
+                        )
+                        # 若该卡存在非空 fact_manifest（M2 蓝图），复验其结构与 sourceHash 是否仍有效
+                        manifest_stale = False
+                        fm_dict = c.get("fact_manifest")
+                        if isinstance(fm_dict, dict) and fm_dict:
+                            try:
+                                locked_refs, refs_with_hash = resolve_locked_refs(c.get("ref_ids"), card_id=c["id"])
+                                pairs = extract_source_pairs_projection(group.get("source_pair_ids") or [], group.get("source_nodes") or [])
+                                exp_sh = compute_card_source_hash(
+                                    card_id=c["id"],
+                                    group_id=group_id,
+                                    pairs=pairs,
+                                    after_zh=str(group.get("after_zh") or ""),
+                                    after_en=str(group.get("after_en") or ""),
+                                    card_type=str(c.get("card_type") or ""),
+                                    visual_mode=c.get("visual_mode") if c.get("visual_mode") in {"inline", "standalone"} else None,
+                                    goal=str(c.get("summary") or "").strip(),
+                                    locks={"ratio": str(c.get("ratio") or ""), "refIds": locked_refs, "copyItems": c.get("copy_items") or []},
+                                    refs=refs_with_hash,
+                                )
+                                fm_ok, _, _ = is_valid_stored_fact_manifest(fm_dict, expected_source_hash=exp_sh)
+                                manifest_stale = not fm_ok
+                            except SplitValidationError:
+                                manifest_stale = True
+                        effective_v_state = "stale" if (is_shared_stale or manifest_stale) else v_state
+                        v_adopted = bool(v and effective_v_state == "adopted" and v_asset)
+
+                        if not v_adopted:
+                            v_for_meta = ({**v, "state": effective_v_state} if v else None)
+                            meta = _card_unresolved_meta(
+                                c,
+                                latest_generations,
+                                is_cover=False,
+                                image_language=lang,
+                                variant=v_for_meta,
+                            )
+                            unresolved.append(
+                                {
+                                    "kind": "card",
+                                    "cardId": c["id"],
+                                    "groupId": group_id,
+                                    "cardNumber": c["card_number"],
+                                    "state": effective_v_state,
+                                    **meta,
+                                }
+                            )
+
+                        if v_adopted and v_asset:
+                            fname = _slug_filename(c, v_asset, image_language=lang)
+                            img_src = resolve_image_src(f"{c['id']}:{lang}", v_asset, fname)
+                            if lang == "en":
+                                has_bilingual = True
+                            md_img = f"![]({img_src})"
+                            clean_parts.append(md_img)
+                            work_parts.append(md_img)
+                            if lang == "zh":
+                                clean_zh_parts.append(md_img)
+                            else:
+                                clean_en_parts.append(md_img)
+                            render_blocks.append(
+                                RenderBlock(
+                                    kind="image",
+                                    node_id=f"{c['id']}:{lang}",
+                                    card_id=c["id"],
+                                    card_number=c["card_number"],
+                                    group_id=group_id,
+                                    section_target=lang,
+                                    lang_hint=lang,
+                                    image_language=lang,
+                                    image_src=img_src,
+                                    image_alt="",
+                                    caption_zh="",
+                                    caption_en="",
+                                )
+                            )
+                        elif mode == "preview":
+                            gen = _lookup_latest_gen(latest_generations, c["id"], lang)
+                            gen_asset = gen.get("asset") if isinstance(gen, dict) else None
+                            lang_tag = "中文版" if lang == "zh" else "英文版"
+                            if lang == "en":
+                                has_bilingual = True
+                            if (
+                                isinstance(gen, dict)
+                                and gen.get("isPendingAdopt")
+                                and isinstance(gen_asset, dict)
+                                and gen_asset.get("url")
+                            ):
+                                render_blocks.append(
+                                    RenderBlock(
+                                        kind="image",
+                                        node_id=f"{c['id']}:{lang}",
+                                        card_id=c["id"],
+                                        card_number=c["card_number"],
+                                        group_id=group_id,
+                                        section_target=lang,
+                                        lang_hint=lang,
+                                        image_language=lang,
+                                        image_src=str(gen_asset["url"]),
+                                        image_alt="",
+                                        caption_zh="",
+                                        caption_en="",
+                                        status_label=f"{lang_tag} AI 成图待核对（点击定位并采用）",
+                                        pending_adopt=True,
+                                    )
+                                )
+                            else:
+                                gen_st = str(gen.get("status") or "") if isinstance(gen, dict) else ""
+                                is_gen_active = gen_st in {"queued", "running"}
+                                if is_gen_active:
+                                    status_txt = f"{lang_tag} · AI 生图中…"
+                                elif gen_st == "failed":
+                                    status_txt = f"{lang_tag} · AI 生图失败（点击重试）"
+                                elif effective_v_state == "failed":
+                                    status_txt = f"{lang_tag} · 提示词失败"
+                                elif effective_v_state == "stale":
+                                    status_txt = f"{lang_tag} · 设计已改，待核对"
+                                else:
+                                    status_txt = f"{lang_tag} · 待配图"
+                                render_blocks.append(
+                                    RenderBlock(
+                                        kind="placeholder",
+                                        node_id=f"{c['id']}:{lang}",
+                                        card_id=c["id"],
+                                        card_number=c["card_number"],
+                                        group_id=group_id,
+                                        section_target=lang,
+                                        lang_hint=lang,
+                                        image_language=lang,
+                                        ratio=(v.get("ratio") if v else None) or c.get("ratio") or ("1024/2320" if c.get("card_type") == "comic" else "2/3"),
+                                        summary=c.get("summary") or c.get("name") or "",
+                                        status_label=status_txt,
+                                        generating=is_gen_active,
+                                    )
+                                )
+
+                after_zh = (group.get("after_zh") or "").strip()
+                after_en = (group.get("after_en") or "").strip()
+                if after_zh:
+                    clean_parts.append(after_zh)
+                    work_parts.append(after_zh)
+                    clean_zh_parts.append(after_zh)
+                    plain_chunks.append(after_zh)
+                    render_blocks.append(
+                        RenderBlock(
+                            kind="paragraph",
+                            node_id=f"{group_id}:after_zh",
+                            role="zh" if after_en else "none",
+                            section_target="zh",
+                            lang_hint="zh",
+                            inline_nodes=[{"type": "text", "text": after_zh}],
+                        )
+                    )
+                    role_map.append({"nodeId": f"{group_id}:after_zh", "role": "zh" if after_en else "none"})
+                    if not after_en:
+                        unresolved.append(
+                            {
+                                "kind": "english_translation_missing",
+                                "nodeId": f"{group_id}:after",
+                                "nodeType": "after",
+                                "reason": f"图后说明「{after_zh[:24]}」缺少英文译文，先中后英模式下需补齐后方可送稿",
+                            }
+                        )
+                if after_en:
+                    has_bilingual = True
+                    clean_parts.append(after_en)
+                    work_parts.append(after_en)
+                    clean_en_parts.append(after_en)
+                    plain_chunks.append(after_en)
+                    render_blocks.append(
+                        RenderBlock(
+                            kind="paragraph",
+                            node_id=f"{group_id}:after_en",
+                            role="en",
+                            section_target="en",
+                            lang_hint="en",
+                            inline_nodes=[{"type": "text", "text": after_en}],
+                        )
+                    )
+                    role_map.append({"nodeId": f"{group_id}:after_en", "role": "en"})
+                continue
+
             all_adopted = True
             for c in group_cards:
                 c_asset = assets.get(c["asset_id"]) if c.get("asset_id") else None
                 if c["state"] != "adopted" or not c_asset:
                     all_adopted = False
-                    meta = _card_unresolved_meta(c, latest_generations, is_cover=False)
+                    meta = _card_unresolved_meta(c, latest_generations, is_cover=False, image_language="bilingual")
                     unresolved.append(
                         {
                             "kind": "card",
@@ -635,7 +1276,7 @@ def serialize_article(
                             )
                         )
                     else:
-                        gen = (latest_generations or {}).get(c["id"]) if mode == "preview" else None
+                        gen = _lookup_latest_gen(latest_generations, c["id"], "bilingual") if mode == "preview" else None
                         gen_asset = gen.get("asset") if isinstance(gen, dict) else None
                         if (
                             mode == "preview"
@@ -695,13 +1336,17 @@ def serialize_article(
         if ntype == "horizontalRule":
             clean_parts.append("---")
             work_parts.append("---")
+            clean_zh_parts.append("---")
+            clean_en_parts.append("---")
             render_blocks.append(RenderBlock(kind="hr"))
             continue
 
         raise SerializationError(str(attrs.get("id") or ntype), f"遇到无法序列化的节点类型：{ntype}")
 
-    # 生成 prompts.md（符合 AGENTS.md 约定）
+    # 生成 prompts.md（符合 AGENTS.md 约定）；zh_then_en 下同步生成独立 prompts-zh.md / prompts-en.md
     prompt_lines = [f"# {title_zh} · 配图提示词清单", ""]
+    prompt_zh_lines = [f"# {title_zh} · 中文配图提示词清单", ""]
+    prompt_en_lines = [f"# {title_en or title_zh} · English Illustration Prompts", ""]
     ordered_cards = sorted(cards.values(), key=lambda c: (0 if c.get("is_cover") else 1, c.get("card_number", 0)))
     for c in ordered_cards:
         # 已恢复卡片跳过
@@ -710,28 +1355,59 @@ def serialize_article(
             if not grp or grp.get("restored"):
                 continue
         label = "封面" if c.get("is_cover") else f"图 {int(c['card_number']):02d}"
-        c_asset = assets.get(c["asset_id"]) if c.get("asset_id") else None
-        fname = f"images/{_slug_filename(c, c_asset)}" if c_asset else f"images/fig-{str(c['id']).replace('card_', '')[:6]}.png（待上传）"
         refs_text = "、".join(
             f"{IP_ASSET_WHITELIST[r]['label']} (`media/ip/{IP_ASSET_WHITELIST[r]['filename']}`)"
             for r in (c.get("ref_ids") or [])
             if r in IP_ASSET_WHITELIST
         ) or "无（纯信息构图）"
-        prompt_lines.extend(
-            [
-                f"## {label} · {c.get('name') or c.get('card_type')}",
-                "",
-                f"- **用途**：{c.get('summary') or '—'}",
-                f"- **图型 / 比例**：`{c.get('card_type')}` / `{c.get('ratio')}`",
-                f"- **参考素材**：{refs_text}",
-                f"- **对应文件**：`{fname}`",
-                "",
-                "```text",
-                (c.get("prompt") or "").strip(),
-                "```",
-                "",
-            ]
-        )
+        if is_split and not c.get("is_cover"):
+            c_vars = variants_map.get(c["id"]) or {}
+            for lang_code, lang_label in (("zh", "中文版"), ("en", "英文版")):
+                v = c_vars.get(lang_code)
+                v_asset = assets.get(v["asset_id"]) if (v and v.get("asset_id")) else None
+                fname = (
+                    f"images/{_slug_filename(c, v_asset, image_language=lang_code)}"
+                    if v_asset
+                    else f"images/fig-{str(c['id']).replace('card_', '')[:6]}-{lang_code}.png（待上传）"
+                )
+                entry_lines = [
+                    f"## {label}（{lang_label}） · {c.get('name') or c.get('card_type')}",
+                    "",
+                    f"- **用途**：{c.get('summary') or '—'}",
+                    f"- **图型 / 比例**：`{c.get('card_type')}` / `{(v.get('ratio') if v else None) or c.get('ratio')}`",
+                    f"- **参考素材**：{refs_text}",
+                    f"- **对应文件**：`{fname}`",
+                    "",
+                    "```text",
+                    ((v.get("prompt") if v else "") or "").strip(),
+                    "```",
+                    "",
+                ]
+                prompt_lines.extend(entry_lines)
+                if lang_code == "zh":
+                    prompt_zh_lines.extend(entry_lines)
+                else:
+                    prompt_en_lines.extend(entry_lines)
+            continue
+        c_asset = assets.get(c["asset_id"]) if c.get("asset_id") else None
+        fname = f"images/{_slug_filename(c, c_asset)}" if c_asset else f"images/fig-{str(c['id']).replace('card_', '')[:6]}.png（待上传）"
+        cover_or_bi_lines = [
+            f"## {label} · {c.get('name') or c.get('card_type')}",
+            "",
+            f"- **用途**：{c.get('summary') or '—'}",
+            f"- **图型 / 比例**：`{c.get('card_type')}` / `{c.get('ratio')}`",
+            f"- **参考素材**：{refs_text}",
+            f"- **对应文件**：`{fname}`",
+            "",
+            "```text",
+            (c.get("prompt") or "").strip(),
+            "```",
+            "",
+        ]
+        prompt_lines.extend(cover_or_bi_lines)
+        if is_split and c.get("is_cover"):
+            prompt_zh_lines.extend(cover_or_bi_lines)
+            prompt_en_lines.extend(cover_or_bi_lines)
 
     return SerializedArticle(
         clean_markdown="\n\n".join(clean_parts) + "\n",
@@ -744,6 +1420,13 @@ def serialize_article(
         plain_text="\n".join(p for p in plain_chunks if p),
         bundle_images=bundle_images,
         signature_id=document.get("signatureId", "manuals"),
+        title_zh=title_zh,
+        title_en=title_en,
+        reading_layout=effective_layout,
+        clean_markdown_zh="\n\n".join(clean_zh_parts) + "\n",
+        clean_markdown_en="\n\n".join(clean_en_parts) + "\n",
+        prompts_markdown_zh="\n".join(prompt_zh_lines),
+        prompts_markdown_en="\n".join(prompt_en_lines),
     )
 
 
@@ -752,8 +1435,14 @@ def build_export_zip(slug: str, serialized: SerializedArticle) -> bytes:
     safe_slug = re.sub(r"[^a-z0-9-]+", "-", slug.lower()).strip("-") or "article-export"
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
-        zf.writestr(f"{safe_slug}/article.md", serialized.clean_markdown.encode("utf-8"))
-        zf.writestr(f"{safe_slug}/prompts.md", serialized.prompts_markdown.encode("utf-8"))
+        if serialized.reading_layout == "zh_then_en":
+            zf.writestr(f"{safe_slug}/article-zh.md", serialized.clean_markdown_zh.encode("utf-8"))
+            zf.writestr(f"{safe_slug}/article-en.md", serialized.clean_markdown_en.encode("utf-8"))
+            zf.writestr(f"{safe_slug}/prompts-zh.md", serialized.prompts_markdown_zh.encode("utf-8"))
+            zf.writestr(f"{safe_slug}/prompts-en.md", serialized.prompts_markdown_en.encode("utf-8"))
+        else:
+            zf.writestr(f"{safe_slug}/article.md", serialized.clean_markdown.encode("utf-8"))
+            zf.writestr(f"{safe_slug}/prompts.md", serialized.prompts_markdown.encode("utf-8"))
         for rel_path, disk_path in serialized.bundle_images.items():
             if disk_path.is_file():
                 zf.write(disk_path, arcname=f"{safe_slug}/{rel_path}")

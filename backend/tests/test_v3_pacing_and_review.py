@@ -326,7 +326,7 @@ def test_t05_conditional_review_outcomes_and_single_http_cap(
     if review_mode == "skip_budget":
         app.state.job_runner._review_skip_after_seconds = 0.0
 
-    art = client.post("/api/articles", json={"text": _build_t05_article_md()}).json()
+    art = client.post("/api/articles", json={"text": _build_t05_article_md(), "readingLayout": "paired"}).json()
     aid = art["id"]
     job = app.state.job_runner.start_auto_layout(aid, run_async=False)
 
@@ -390,7 +390,7 @@ def test_t05_review_cancelled_or_article_edited_never_commits_stale_layout(
 
     client, app = _make_app(tmp_path, monkeypatch, handler)
     app_ref["app"] = app
-    art = client.post("/api/articles", json={"text": _build_t05_article_md()}).json()
+    art = client.post("/api/articles", json={"text": _build_t05_article_md(), "readingLayout": "paired"}).json()
     aid = art["id"]
     job = app.state.job_runner.start_auto_layout(aid, run_async=False)
     assert job["invalidated"] is True
@@ -548,7 +548,7 @@ def test_t07_split_into_three_cards_failed_card_not_retried_and_limit_fails_clea
         "第三段作为中间保留文字承接上下文。\n\n"
         "第四段给出核对点 A 和核对点 B 的关键检查项。\n"
     )
-    art = client.post("/api/articles", json={"text": md}).json()
+    art = client.post("/api/articles", json={"text": md, "readingLayout": "paired"}).json()
     aid = art["id"]
     job = app.state.job_runner.start_auto_layout(aid, run_async=False)
 
@@ -655,7 +655,7 @@ def test_t07_split_into_three_cards_failed_card_not_retried_and_limit_fails_clea
         raise AssertionError(f"Unexpected payload: {payload}")
 
     client2, app2 = _make_app(tmp_path / "sub2", monkeypatch, always_split_handler)
-    art2 = client2.post("/api/articles", json={"text": "# 超限拆图测试\n\n包含四个复杂要点的超长技术段落。\n"}).json()
+    art2 = client2.post("/api/articles", json={"text": "# 超限拆图测试\n\n包含四个复杂要点的超长技术段落。\n", "readingLayout": "paired"}).json()
     job2 = app2.state.job_runner.start_auto_layout(art2["id"], run_async=False)
     assert job2["status"] == "partial_failed"
     bundle2 = client2.get(f"/api/articles/{art2['id']}").json()

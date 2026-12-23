@@ -547,6 +547,14 @@ onBeforeUnmount(() => {
               >
                 {{ item.title }}
               </button>
+              <span
+                v-if="item.readingLayout === 'paired'"
+                class="orig-en-badge"
+                style="font-size: 10.5px; flex-shrink: 0"
+                title="历史逐段对照版式稿件"
+              >
+                历史逐段稿
+              </span>
             </div>
             <span class="hide-sm">{{ item.author }}</span>
             <div class="counts hide-sm">

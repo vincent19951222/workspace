@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import hmac
 import json
 import logging
@@ -11,8 +12,14 @@ from typing import Any
 
 from fastapi import Depends, FastAPI, File, Form, HTTPException, Query, Request, Response, UploadFile, status
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, PlainTextResponse
+from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse
 from fastapi.staticfiles import StaticFiles
+
+from .ai.split_service import (
+    prepare_split_prompts,
+    suggest_split_card_revision,
+    translate_article_blocks,
+)
 
 from .ai_config_service import (
     collect_runtime_secrets,
@@ -38,11 +45,14 @@ from .article_service import (
     get_recovery_history,
     list_articles,
     load_article_bundle,
+    resolve_card_image_language,
+    resolve_original_image_en,
     restore_article,
     restore_figure_group,
     save_recovery_snapshot,
     update_article,
     update_card,
+    update_original_image_policy,
 )
 from .diff_service import get_article_diff
 from .assets_service import AssetValidationError, store_validated_image
@@ -50,6 +60,7 @@ from .auth import is_unified_passcode, issue_session_cookie, verify_admin_access
 from .config import (
     IP_ASSET_WHITELIST,
     IP_ROOT,
+    MAX_PUBLISH_HTML_BYTES,
     MEDIA_ROOT,
     SAMPLES_ROOT,
     WORKBENCH_ROOT,
@@ -70,6 +81,7 @@ from .models import (
     AdminPromptUpdateRequest,
     AdminTestRequest,
     AdminWechatConfigRequest,
+    ArticleBatchGenerateImagesRequest,
     ArticleCreateTextRequest,
     ArticleUpdateRequest,
     AuthLoginRequest,
@@ -80,8 +92,12 @@ from .models import (
     GroupCreateRequest,
     GroupRestoreRequest,
     JobRetryRequest,
+    OriginalImageEnPolicyRequest,
+    PrepareSplitPromptsRequest,
     RestoreRequest,
     SnapshotCreateRequest,
+    SplitBatchGenerateImagesRequest,
+    TranslateBlocksRequest,
 )
 from .prompt_service import (
     list_admin_prompts,
@@ -124,7 +140,12 @@ def create_app(
 
     app.add_middleware(
         CORSMiddleware,
-        allow_origins=["http://127.0.0.1:5173", "http://localhost:5173"],
+        allow_origins=[
+            "http://127.0.0.1:5173",
+            "http://localhost:5173",
+            "http://127.0.0.1:5174",
+            "http://localhost:5174",
+        ],
         allow_credentials=True,
         allow_methods=["*"],
         allow_headers=["*"],
@@ -264,13 +285,20 @@ def create_app(
             source_type=payload.sourceType,
             filename=payload.filename,
             author=payload.author,
+            reading_layout=payload.readingLayout or "zh_then_en",
         )
 
     @app.post("/api/articles/import", dependencies=[Depends(require_team)], status_code=status.HTTP_201_CREATED)
     async def api_create_article_file(
         file: UploadFile = File(...),
         author: str | None = Form(default=None),
+        readingLayout: str | None = Form(default=None),
     ) -> dict[str, Any]:
+        if readingLayout is not None and readingLayout not in {"paired", "zh_then_en"}:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail={"code": "INVALID_READING_LAYOUT", "message": f"不支持的阅读版式：{readingLayout}"},
+            )
         fname = (file.filename or "upload").strip()
         suffix = Path(fname).suffix.lower()
 
@@ -322,6 +350,7 @@ def create_app(
             source_type=source_type,
             filename=fname,
             author=author,
+            reading_layout=readingLayout or "zh_then_en",
         )
 
     @app.get("/api/articles/{article_id}", dependencies=[Depends(require_team)])
@@ -344,6 +373,7 @@ def create_app(
             title_en=payload.titleEn,
             author=payload.author,
             digest=payload.digest,
+            reading_layout=payload.readingLayout,
             document=payload.document,
             snapshot_reason=payload.snapshotReason,
             force_snapshot=payload.forceSnapshot,
@@ -432,6 +462,7 @@ def create_app(
             db,
             card_id,
             expected_revision=payload.revision,
+            image_language=payload.imageLanguage,
             card_type=payload.cardType,
             visual_mode=payload.visualMode,
             name=payload.name,
@@ -448,8 +479,84 @@ def create_app(
 
     @app.post("/api/cards/{card_id}/suggest", dependencies=[Depends(require_team)])
     def api_suggest_card(card_id: str, payload: CardSuggestRequest) -> dict[str, Any]:
-        """单卡局部改图建议（已配置 AI 时调用 OpenAI Responses API，未配置时回退本地占位）。"""
+        """单卡局部改图建议（zh/en 分区变体走 card_revise_split，其余沿用逐段 card_revise）。"""
+        if payload.imageLanguage in {"zh", "en"}:
+            return suggest_split_card_revision(
+                db,
+                client_factory=job_runner.get_client,
+                card_id=card_id,
+                image_language=payload.imageLanguage,
+                feedback=payload.feedback,
+                expected_shared_plan_version=payload.sharedPlanVersion,
+                expected_plan_version=payload.planVersion,
+            )
         return job_runner.suggest_card_revision(card_id, payload.feedback)
+
+    @app.post("/api/articles/{article_id}/prepare-split-prompts", dependencies=[Depends(require_team)])
+    def api_prepare_split_prompts(article_id: str, payload: PrepareSplitPromptsRequest) -> dict[str, Any]:
+        """M2：单次文本调用为选定活动正文卡产出共享蓝图与纯中文/纯英文独立生图提示词（0 次生图调用）。"""
+        return prepare_split_prompts(
+            db,
+            client_factory=job_runner.get_client,
+            article_id=article_id,
+            revision=payload.revision,
+            card_ids=payload.cardIds,
+        )
+
+    @app.post("/api/articles/{article_id}/batch-generate-images", dependencies=[Depends(require_team)])
+    def api_batch_generate_images(article_id: str, payload: SplitBatchGenerateImagesRequest) -> JSONResponse:
+        """M2：按单轨语种（zh 或 en）与持久化 operationId 幂等批量启动 AI 生图。"""
+        status_code, body = image_gen_runner.start_split_batch_generation(
+            article_id,
+            revision=payload.revision,
+            operation_id=payload.operationId,
+            image_language=payload.imageLanguage,
+            card_ids=payload.cardIds,
+        )
+        return JSONResponse(status_code=status_code, content=body)
+
+    @app.post("/api/articles/{article_id}/translate-blocks", dependencies=[Depends(require_team)])
+    def api_translate_blocks(article_id: str, payload: TranslateBlocksRequest) -> dict[str, Any]:
+        """M2：为选中的受保护表格与列表生成英文补译草案（仅校验返回，不写库不改 revision）。"""
+        return translate_article_blocks(
+            db,
+            client_factory=job_runner.get_client,
+            article_id=article_id,
+            revision=payload.revision,
+            block_ids=payload.blockIds,
+        )
+
+    @app.post("/api/articles/{article_id}/original-image/en-resolution", dependencies=[Depends(require_team)])
+    async def api_resolve_original_image_en(
+        article_id: str,
+        revision: int = Form(...),
+        nodeId: str = Form(...),
+        enPolicy: str = Form(...),
+        enSteps: str = Form(default=""),
+        captionEn: str | None = Form(default=None),
+        sourceLanguage: str | None = Form(default=None),
+        confirmNeutral: bool | None = Form(default=None),
+        file: UploadFile | None = File(default=None),
+    ) -> dict[str, Any]:
+        """M2：统一 multipart/form-data 原图英文处置入口（严格绑定源指纹与中立图声明）。"""
+        raw_bytes: bytes | None = None
+        if file is not None:
+            raw_bytes = await _read_upload_limited(file, settings.max_image_bytes, "图片文件")
+        resolution, _article = resolve_original_image_en(
+            db,
+            settings,
+            article_id,
+            nodeId,
+            expected_revision=revision,
+            en_policy=enPolicy,
+            en_steps=enSteps,
+            caption_en=captionEn,
+            source_language=sourceLanguage,
+            confirm_neutral=confirmNeutral,
+            en_file_bytes=raw_bytes,
+            require_explicit_confirm_neutral=True,
+        )
+        return resolution
 
     # ------------------------------------------------------------------
     # Unattended AI Pipeline Jobs
@@ -478,12 +585,32 @@ def create_app(
     # ------------------------------------------------------------------
 
     @app.post("/api/cards/{card_id}/assets", dependencies=[Depends(require_team)], status_code=status.HTTP_201_CREATED)
-    async def api_upload_card_asset(card_id: str, file: UploadFile = File(...)) -> dict[str, Any]:
+    async def api_upload_card_asset(
+        card_id: str,
+        file: UploadFile = File(...),
+        imageLanguage: str | None = Form(default=None),
+    ) -> dict[str, Any]:
         raw_bytes = await _read_upload_limited(file, settings.max_image_bytes, "图片文件")
         with db.transaction() as conn:
             crow = conn.execute("SELECT * FROM cards WHERE id = ?", (card_id,)).fetchone()
             if not crow:
                 raise HTTPException(status_code=404, detail={"code": "CARD_NOT_FOUND", "message": "配图卡片不存在"})
+            arow = conn.execute("SELECT reading_layout FROM articles WHERE id = ?", (crow["article_id"],)).fetchone()
+            reading_layout = str(arow["reading_layout"] or "paired") if arow else "paired"
+            is_cover = bool(crow["is_cover"])
+            target_lang = resolve_card_image_language(reading_layout, is_cover=is_cover, requested=imageLanguage)
+
+            crow_keys = set(crow.keys())
+            shared_pv = int(crow["shared_plan_version"]) if "shared_plan_version" in crow_keys and crow["shared_plan_version"] is not None else 1
+            if target_lang in {"zh", "en"}:
+                vrow = conn.execute(
+                    "SELECT plan_version FROM card_variants WHERE card_id = ? AND image_language = ?",
+                    (card_id, target_lang),
+                ).fetchone()
+                plan_ver = int(vrow["plan_version"]) if vrow else 1
+            else:
+                plan_ver = int(crow["plan_version"])
+
             try:
                 stored = store_validated_image(
                     conn,
@@ -491,9 +618,11 @@ def create_app(
                     article_id=crow["article_id"],
                     raw_bytes=raw_bytes,
                     card_id=card_id,
-                    plan_version=int(crow["plan_version"]),
+                    image_language=target_lang,
+                    shared_plan_version=shared_pv,
+                    plan_version=plan_ver,
                     kind="card_image",
-                    is_cover=bool(crow["is_cover"]),
+                    is_cover=is_cover,
                 )
             except AssetValidationError as exc:
                 raise HTTPException(
@@ -511,12 +640,19 @@ def create_app(
         return image_gen_runner.start_card_generation(
             card_id,
             prompt_override=payload.prompt if payload else None,
+            image_language=payload.imageLanguage if payload else None,
         )
 
     @app.post("/api/articles/{article_id}/generate-images", dependencies=[Depends(require_team)])
-    def api_generate_article_images(article_id: str) -> dict[str, Any]:
+    def api_generate_article_images(
+        article_id: str,
+        payload: ArticleBatchGenerateImagesRequest | None = None,
+    ) -> dict[str, Any]:
         """批量为文章中尚未采用且已有提示词的卡片启动 AI 生图。"""
-        return image_gen_runner.start_article_batch_generation(article_id)
+        return image_gen_runner.start_article_batch_generation(
+            article_id,
+            image_language=payload.imageLanguage if payload else None,
+        )
 
     @app.get("/api/articles/{article_id}/image-generations", dependencies=[Depends(require_team)])
     def api_list_article_image_generations(article_id: str) -> dict[str, Any]:
@@ -533,7 +669,10 @@ def create_app(
         node_id: str,
         revision: int = Form(...),
         file: UploadFile = File(...),
+        imageLanguage: str = Form(default="zh"),
     ) -> dict[str, Any]:
+        if imageLanguage not in {"bilingual", "zh", "en"}:
+            raise HTTPException(status_code=400, detail={"code": "INVALID_IMAGE_LANGUAGE", "message": f"不支持的 imageLanguage：{imageLanguage}"})
         raw_bytes = await _read_upload_limited(file, settings.max_image_bytes, "图片文件")
         with db.transaction() as conn:
             row = conn.execute("SELECT * FROM articles WHERE id = ?", (article_id,)).fetchone()
@@ -551,19 +690,47 @@ def create_app(
             )
             if not target:
                 raise HTTPException(status_code=404, detail={"code": "NODE_NOT_FOUND", "message": "未找到对应的原稿图片节点"})
+            if imageLanguage == "en":
+                src_aid = target["attrs"].get("assetId")
+                if src_aid:
+                    src_arow_pre = conn.execute("SELECT sha256 FROM assets WHERE id = ? AND article_id = ?", (src_aid, article_id)).fetchone()
+                    if src_arow_pre and str(src_arow_pre["sha256"]) == hashlib.sha256(raw_bytes).hexdigest():
+                        raise HTTPException(
+                            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                            detail={"code": "DUPLICATE_SOURCE_IMAGE_BYTES", "nodeId": node_id, "message": "英文截图与中文原图字节完全一致，不得充数。"},
+                        )
             try:
                 stored = store_validated_image(
                     conn,
                     settings,
                     article_id=article_id,
                     raw_bytes=raw_bytes,
-                    kind="missing_upload",
+                    image_language=imageLanguage,
+                    kind="original_image_en" if imageLanguage == "en" else "missing_upload",
                 )
             except AssetValidationError as exc:
                 raise HTTPException(status_code=400, detail={"code": "INVALID_IMAGE", "message": str(exc)}) from None
 
-            target["attrs"]["assetId"] = stored["id"]
-            target["attrs"]["missing"] = False
+            if imageLanguage == "en":
+                src_aid = target["attrs"].get("assetId")
+                if src_aid:
+                    src_arow = conn.execute("SELECT sha256 FROM assets WHERE id = ? AND article_id = ?", (src_aid, article_id)).fetchone()
+                    target["attrs"]["sourceAssetId"] = src_aid
+                    target["attrs"]["sourceSha256"] = str(src_arow["sha256"]) if src_arow else ""
+                target["attrs"]["enAssetId"] = stored["id"]
+                target["attrs"]["enPolicy"] = "en_screenshot"
+                target["attrs"]["enSteps"] = ""
+            else:
+                prev_aid = target["attrs"].get("assetId")
+                target["attrs"]["assetId"] = stored["id"]
+                target["attrs"]["missing"] = False
+                target["attrs"]["sourceAssetId"] = stored["id"]
+                target["attrs"]["sourceSha256"] = stored["sha256"]
+                # 更换原图时强制重置英文处置回 pending，避免旧英文处置误挂到新原图
+                if prev_aid and prev_aid != stored["id"]:
+                    target["attrs"]["enPolicy"] = "pending"
+                    target["attrs"]["enAssetId"] = None
+                    target["attrs"]["enSteps"] = ""
             now = utc_now()
             conn.execute(
                 "UPDATE articles SET revision = ?, document_json = ?, updated_at = ? WHERE id = ?",
@@ -571,6 +738,25 @@ def create_app(
             )
             bundle = load_article_bundle(conn, article_id)
             return {"asset": stored, "article": format_article_api_response(bundle)}
+
+    @app.patch("/api/articles/{article_id}/original-images/{node_id}", dependencies=[Depends(require_team)])
+    def api_update_original_image_policy(
+        article_id: str,
+        node_id: str,
+        payload: OriginalImageEnPolicyRequest,
+    ) -> dict[str, Any]:
+        return update_original_image_policy(
+            db,
+            settings,
+            article_id,
+            node_id,
+            expected_revision=payload.revision,
+            en_policy=payload.enPolicy,
+            en_steps=payload.enSteps,
+            caption_en=payload.captionEn,
+            source_language=payload.sourceLanguage,
+            confirm_neutral=payload.confirmNeutral,
+        )
 
     @app.get("/api/assets/layout/{name}", dependencies=[Depends(require_team)])
     def api_layout_image(name: str) -> FileResponse:
@@ -623,13 +809,15 @@ def create_app(
         try:
             bundle = load_article_bundle(conn, article_id)
             latest_gens = {
-                item["cardId"]: item for item in image_gen_runner.list_article_latest_generations(article_id)
+                (item["cardId"], item.get("imageLanguage", "bilingual")): item
+                for item in image_gen_runner.list_article_latest_generations(article_id)
             }
             try:
                 serialized = serialize_article(
                     article=bundle["article"],
                     groups=bundle["groups"],
                     cards=bundle["cards"],
+                    card_variants=bundle.get("card_variants"),
                     assets=bundle["assets"],
                     assets_dir=settings.assets_dir,
                     mode="preview",
@@ -644,6 +832,7 @@ def create_app(
             return {
                 "articleId": article_id,
                 "revision": bundle["article"]["revision"],
+                "readingLayout": serialized.reading_layout,
                 "html": rendered_html,
                 "htmlBytes": len(rendered_html.encode("utf-8")),
                 "hasBilingual": serialized.has_bilingual,
@@ -675,18 +864,20 @@ def create_app(
                     article=art,
                     groups=bundle["groups"],
                     cards=bundle["cards"],
+                    card_variants=bundle.get("card_variants"),
                     assets=bundle["assets"],
                     assets_dir=settings.assets_dir,
                     mode="publish",
                 )
                 pub_html = render_serialized_hit_style(pub_ser, preview_mode=False)
                 html_bytes = len(pub_html.encode("utf-8"))
-                if html_bytes >= 1_000_000:
+                if html_bytes >= MAX_PUBLISH_HTML_BYTES:
                     issues.append({"kind": "size", "message": f"正文 HTML 体积 {html_bytes:,} 字节，超过微信 1 MB 限制"})
 
             return {
                 "ready": len(issues) == 0,
                 "revision": art["revision"],
+                "readingLayout": serialized.reading_layout,
                 "htmlBytes": html_bytes,
                 "issues": issues,
             }
@@ -696,7 +887,7 @@ def create_app(
     @app.get("/api/articles/{article_id}/export", dependencies=[Depends(require_team)])
     def api_export_article(
         article_id: str,
-        format: str = Query(default="zip", pattern="^(clean_md|work_md|zip)$"),
+        format: str = Query(default="zip", pattern="^(clean_md|clean_md_zh|clean_md_en|work_md|zip)$"),
     ) -> Response:
         conn = db.connect()
         try:
@@ -706,6 +897,7 @@ def create_app(
                 article=art,
                 groups=bundle["groups"],
                 cards=bundle["cards"],
+                card_variants=bundle.get("card_variants"),
                 assets=bundle["assets"],
                 assets_dir=settings.assets_dir,
                 mode="bundle",
@@ -716,6 +908,18 @@ def create_app(
                     serialized.clean_markdown,
                     media_type="text/markdown; charset=utf-8",
                     headers={"Content-Disposition": f'attachment; filename="{safe_stem}.md"'},
+                )
+            if format == "clean_md_zh":
+                return PlainTextResponse(
+                    serialized.clean_markdown_zh,
+                    media_type="text/markdown; charset=utf-8",
+                    headers={"Content-Disposition": f'attachment; filename="{safe_stem}-zh.md"'},
+                )
+            if format == "clean_md_en":
+                return PlainTextResponse(
+                    serialized.clean_markdown_en,
+                    media_type="text/markdown; charset=utf-8",
+                    headers={"Content-Disposition": f'attachment; filename="{safe_stem}-en.md"'},
                 )
             if format == "work_md":
                 return PlainTextResponse(

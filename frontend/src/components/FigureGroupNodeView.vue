@@ -2,19 +2,71 @@
 import { computed, inject, type Ref } from "vue";
 import { NodeViewWrapper, type NodeViewProps } from "@tiptap/vue-3";
 import AppIcon from "@/components/AppIcon.vue";
+import SplitFigureCard from "@/components/SplitFigureCard.vue";
 import { useCardSuggestStore } from "@/stores/cardSuggest";
 import { useUiStore } from "@/stores/ui";
-import type { ArticleDetail, CardItem, JobStatusResponse } from "@/types/workbench";
+import type {
+  ArticleDetail,
+  CardItem,
+  ImageLanguage,
+  JobStatusResponse,
+  OriginalImageEnPolicy,
+  OriginalImageSourceLanguage,
+  SplitImageLanguage,
+  TranslatedListBlock,
+  TranslatedTableBlock,
+} from "@/types/workbench";
+
+export type JumpBlockKind = "heading" | "pair" | "card" | "table" | "list" | "orig";
+
+export interface FlashingTargetState {
+  lang: SplitImageLanguage;
+  kind: JumpBlockKind;
+  id: string;
+}
 
 export interface WorkbenchEditorBus {
   article: Ref<ArticleDetail | null>;
   jobStatus: Ref<JobStatusResponse | null>;
   activeCardId: Ref<string | null>;
+  activeCardLanguage?: Ref<ImageLanguage>;
   flashingCardId: Ref<string | null>;
-  onOpenDraw: (card: CardItem) => void;
-  onGenerateCardImage?: (card: CardItem) => void;
+  flashingTarget?: Ref<FlashingTargetState | null>;
+  isLocked?: Ref<boolean>;
+  onOpenDraw: (card: CardItem, imageLanguage?: ImageLanguage) => void;
+  onGenerateCardImage?: (card: CardItem, imageLanguage?: ImageLanguage) => void;
   onRetryCard?: (cardId: string) => void;
-  onUploadOriginalImage: (nodeId: string, file: File) => void;
+  onUploadOriginalImage: (nodeId: string, file: File, imageLanguage?: ImageLanguage) => void;
+  onUpdateOriginalImagePolicy?: (
+    nodeId: string,
+    payload: {
+      enPolicy: OriginalImageEnPolicy;
+      enSteps?: string;
+      captionEn?: string;
+      sourceLanguage?: OriginalImageSourceLanguage;
+      confirmNeutral?: boolean;
+      file?: File;
+    },
+  ) => Promise<boolean>;
+  onTranslateTableBlock?: (nodeId: string) => Promise<TranslatedTableBlock | null>;
+  onSaveTableTranslation?: (
+    nodeId: string,
+    payload: { headersEn: string[]; rowsEn: string[][]; enSourceHash?: string },
+  ) => Promise<boolean>;
+  onTranslateListBlock?: (nodeId: string) => Promise<TranslatedListBlock | null>;
+  onSaveListTranslation?: (
+    nodeId: string,
+    payload: { enItems: string[][]; enSourceHash?: string },
+  ) => Promise<boolean>;
+  registerJumpEl?: (
+    articleId: string,
+    lang: SplitImageLanguage,
+    kind: JumpBlockKind,
+    id: string,
+    el: HTMLElement | null,
+  ) => void;
+  onJumpToTarget?: (lang: SplitImageLanguage, kind: JumpBlockKind, id: string) => void;
+  onBlockDraftStateChange?: (draftKey: string, dirty: boolean) => void;
 }
 
 const props = defineProps<NodeViewProps>();
@@ -23,6 +75,7 @@ const ui = useUiStore();
 const suggestStore = useCardSuggestStore();
 
 const groupId = computed(() => String(props.node.attrs.groupId || ""));
+const isSplitLayout = computed(() => bus?.article.value?.readingLayout === "zh_then_en");
 
 const group = computed(() => bus?.article.value?.groups.find((g) => g.id === groupId.value) || null);
 
@@ -51,7 +104,12 @@ function isPromptRunning(c: CardItem): boolean {
   const meta = cardJobMeta(c);
   if (meta) return meta.status === "pending" && Boolean(meta.startedAt);
   const js = bus?.jobStatus.value;
-  return Boolean(js && !js.invalidated && (js.status === "queued" || js.status === "running") && !c.prompt?.trim());
+  if (!js || js.invalidated || (js.status !== "queued" && js.status !== "running")) return false;
+  return !c.prompt?.trim();
+}
+
+function isPromptFailed(c: CardItem): boolean {
+  return c.state === "failed" || cardJobMeta(c)?.status === "failed";
 }
 
 function isPromptGenerating(c: CardItem): boolean {
@@ -87,14 +145,14 @@ function previewThumb(c: CardItem): string | null {
 }
 
 function statusText(c: CardItem): string {
-  if (isPromptRunning(c)) return "设计并生成提示词中";
-  if (isPromptQueued(c)) return "等待处理";
-  if (isSuggestRevising(c)) return "调整方案中…";
-  if (isImageGenerating(c)) return "生图中…";
+  if (isPromptRunning(c)) return "写提示词中";
+  if (isPromptQueued(c)) return "等待写提示词";
+  if (isSuggestRevising(c)) return "改图中";
+  if (isImageGenerating(c)) return "生图中";
   if (hasPendingCandidate(c)) return "新图待采用";
   if (isSuggestError(c)) return "改图失败";
   if (isImageGenFailed(c)) return "生图失败";
-  if (c.state === "failed" || cardJobMeta(c)?.status === "failed") return "提示词失败";
+  if (isPromptFailed(c)) return "提示词失败";
   if (c.state === "adopted" && c.imageUrl) return "已采用";
   return c.prompt?.trim() ? "提示词已就绪" : "待制作";
 }
@@ -122,18 +180,30 @@ function isGeneratingState(c: CardItem): boolean {
 
 function handleOpenDrawer(c: CardItem) {
   if (isPromptGenerating(c)) return;
-  bus?.onOpenDraw(c);
+  bus?.onOpenDraw(c, "bilingual");
 }
 
 function handleQuickGenerate(c: CardItem, e: MouseEvent) {
   e.stopPropagation();
   if (isPromptGenerating(c) || isSuggestRevising(c) || isImageGenerating(c) || !c.prompt?.trim()) return;
-  bus?.onGenerateCardImage?.(c);
+  bus?.onGenerateCardImage?.(c, "bilingual");
 }
 </script>
 
 <template>
   <NodeViewWrapper class="tt-figure-group-wrapper" contenteditable="false">
+    <template v-if="isSplitLayout">
+      <SplitFigureCard
+        v-for="c in groupCards"
+        :key="c.id"
+        :card="c"
+        language="zh"
+        :article-id="bus?.article.value?.id || ''"
+        :locked="Boolean(bus?.isLocked?.value)"
+      />
+      <p v-if="group?.afterZh" class="split-after-caption">{{ group.afterZh }}</p>
+    </template>
+    <template v-else>
     <div
       v-for="c in groupCards"
       :key="c.id"
@@ -169,6 +239,7 @@ function handleQuickGenerate(c: CardItem, e: MouseEvent) {
             {{ statusText(c) }}
           </span>
         </div>
+
         <p v-if="!isReady(c)" class="slot-summary" :class="{ 'is-error-text': isErrorState(c) || hasPendingCandidate(c) }">
           <template v-if="isPromptRunning(c)">
             正在设计构图并生成生图提示词…
@@ -213,7 +284,7 @@ function handleQuickGenerate(c: CardItem, e: MouseEvent) {
           </button>
         </template>
         <button v-else-if="isPromptGenerating(c)" class="outline" type="button" disabled>
-          撰写中…
+          {{ isPromptRunning(c) ? "写提示词中" : "等待写提示词" }}
         </button>
         <button
           v-else-if="isSuggestRevising(c) || isImageGenerating(c)"
@@ -263,5 +334,6 @@ function handleQuickGenerate(c: CardItem, e: MouseEvent) {
         </button>
       </div>
     </div>
+    </template>
   </NodeViewWrapper>
 </template>

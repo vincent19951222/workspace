@@ -19,7 +19,26 @@ from fastapi import HTTPException, status
 from ..ai.client import AIError, AITruncatedError, OpenAIResponsesClient
 from ..ai.pacing import inspect_live_pacing, inspect_pacing
 from ..ai_config_service import resolve_active_text_profile
-from ..ai.prompts_loader import available_ip_refs, compose_instructions, load_ip_rules_summary
+from ..ai.prompts_loader import (
+    available_ip_refs,
+    compose_instructions,
+    load_ip_rules_summary,
+    load_split_prompt_instructions,
+)
+from ..ai.split_service import (
+    call_and_validate_card_prompt_split,
+    commit_single_card_split_prompt_in_tx,
+    inspect_card_split_prepare_plan,
+    translate_blocks_core,
+)
+from ..ai.split_spec import (
+    SplitValidationError,
+    compute_list_source_hash,
+    compute_table_source_hash,
+    ensure_document_block_ids,
+    inspect_list_shape,
+    is_valid_list_en_items,
+)
 from ..ai.validators import (
     AIValidationError,
     CARD_PROMPT_SCHEMA,
@@ -49,6 +68,31 @@ from ..serializer.document import inline_nodes_to_markdown, inline_nodes_to_plai
 CHUNK_TARGET_CJK = 1200
 MAX_SPLIT_RETRIES = 2
 _CJK_RE = re.compile(r"[\u4e00-\u9fff]")
+SPLIT_PLAN_CAPACITY_ADDENDUM = (
+    "\n\n【先中后英分区版式补充要求】\n"
+    "同一逻辑卡分别成两张单语图。按较长一侧在 350px 的可读性判断容量，不累计两种文字。仅单语仍放不下时考虑拆卡。"
+)
+
+
+def _is_valid_table_en_complete(headers: list[str], rows: list[list[str]], headers_en: Any, rows_en: Any) -> bool:
+    if not isinstance(headers_en, list) or len(headers_en) != len(headers):
+        return False
+    if not isinstance(rows_en, list) or len(rows_en) != len(rows):
+        return False
+    for zh_h, en_h in zip(headers, headers_en):
+        if not isinstance(en_h, str):
+            return False
+        if zh_h.strip() and not en_h.strip():
+            return False
+    for zh_r, en_r in zip(rows, rows_en):
+        if not isinstance(en_r, list) or len(en_r) != len(zh_r):
+            return False
+        for zh_c, en_c in zip(zh_r, en_r):
+            if not isinstance(en_c, str):
+                return False
+            if zh_c.strip() and not en_c.strip():
+                return False
+    return True
 
 
 def _count_cjk(text: str) -> int:
@@ -713,9 +757,12 @@ class AIJobRunner:
             initial_cjk, initial_pair_count = _count_doc_initial_stats(art["document"])
 
             job_id = f"job_{uuid.uuid4().hex[:10]}"
+            art_reading_layout = str(art.get("reading_layout") or "paired")
             progress = {
                 "stage": "translate",
                 "stageNotice": "",
+                "readingLayout": art_reading_layout,
+                "blocksTranslated": art_reading_layout != "zh_then_en",
                 "textProfileId": client.profile.id,
                 "textModel": client.profile.model,
                 "outline": outline,
@@ -782,9 +829,15 @@ class AIJobRunner:
             prompts_done = sum(1 for c in active_card_entries if c.get("status") == "done")
             prompts_total = len(active_card_entries)
 
+            art_row = conn.execute("SELECT reading_layout FROM articles WHERE id = ?", (row["article_id"],)).fetchone()
+            art_layout = (
+                str(art_row["reading_layout"])
+                if art_row and "reading_layout" in set(art_row.keys()) and art_row["reading_layout"]
+                else "paired"
+            )
             art_cards = conn.execute(
                 """
-                SELECT c.is_cover, c.state, c.asset_id FROM cards c
+                SELECT c.id, c.is_cover, c.state, c.asset_id, c.shared_plan_version FROM cards c
                 LEFT JOIN figure_groups g ON c.group_id = g.id
                 WHERE c.article_id = ? AND (c.is_cover = 1 OR g.id IS NULL OR g.restored = 0)
                 """,
@@ -792,7 +845,24 @@ class AIJobRunner:
             ).fetchall()
             body_cards = [c for c in art_cards if not c["is_cover"]]
             cover_ready = sum(1 for c in art_cards if c["is_cover"] and c["state"] == "adopted" and c["asset_id"])
-            body_adopted = sum(1 for c in body_cards if c["state"] == "adopted" and c["asset_id"])
+            if art_layout == "zh_then_en":
+                vrows = conn.execute(
+                    "SELECT card_id, image_language, state, asset_id, shared_plan_version FROM card_variants WHERE article_id = ?",
+                    (row["article_id"],),
+                ).fetchall()
+                v_map = {(str(v["card_id"]), str(v["image_language"])): v for v in vrows}
+                body_adopted = 0
+                for bc in body_cards:
+                    cid_b = str(bc["id"])
+                    spv_b = int(bc["shared_plan_version"] or 1)
+                    for lang in ("zh", "en"):
+                        vr = v_map.get((cid_b, lang))
+                        if vr and vr["state"] == "adopted" and vr["asset_id"] and int(vr["shared_plan_version"] or 1) >= spv_b:
+                            body_adopted += 1
+                body_total = len(body_cards) * 2
+            else:
+                body_adopted = sum(1 for c in body_cards if c["state"] == "adopted" and c["asset_id"])
+                body_total = len(body_cards)
 
             elapsed_ms, step_elapsed_ms = _compute_job_timing(row, progress)
             raw_steps = progress.get("steps")
@@ -827,7 +897,7 @@ class AIJobRunner:
                 "promptsDone": prompts_done,
                 "promptsTotal": prompts_total,
                 "bodyAdopted": body_adopted,
-                "bodyTotal": len(body_cards),
+                "bodyTotal": body_total,
                 "coverReady": cover_ready,
                 "steps": steps_out,
                 "elapsedMs": elapsed_ms,
@@ -909,9 +979,22 @@ class AIJobRunner:
                         cmeta["error"] = ""
                         cmeta["startedAt"] = None
                         cmeta["attemptSeq"] = int(cmeta.get("attemptSeq") or 0) + 1
-                        crow_r = conn.execute("SELECT plan_version FROM cards WHERE id = ?", (target_id,)).fetchone()
+                        crow_r = conn.execute(
+                            "SELECT plan_version, shared_plan_version FROM cards WHERE id = ?",
+                            (target_id,),
+                        ).fetchone()
                         if crow_r:
                             cmeta["expectedPlanVersion"] = int(crow_r["plan_version"])
+                            cmeta["expectedSharedPlanVersion"] = int(crow_r["shared_plan_version"] or 1)
+                        vrows_r = conn.execute(
+                            "SELECT image_language, plan_version FROM card_variants WHERE card_id = ?",
+                            (target_id,),
+                        ).fetchall()
+                        vpv_map: dict[str, int | None] = {"zh": None, "en": None}
+                        for vr in vrows_r:
+                            if vr["image_language"] in vpv_map:
+                                vpv_map[str(vr["image_language"])] = int(vr["plan_version"])
+                        cmeta["expectedVariantPlanVersions"] = vpv_map
                         reset_any = True
                 else:
                     for ch in progress.get("chunks") or []:
@@ -925,9 +1008,22 @@ class AIJobRunner:
                             cmeta["error"] = ""
                             cmeta["startedAt"] = None
                             cmeta["attemptSeq"] = int(cmeta.get("attemptSeq") or 0) + 1
-                            crow_r = conn.execute("SELECT plan_version FROM cards WHERE id = ?", (cid_k,)).fetchone()
+                            crow_r = conn.execute(
+                                "SELECT plan_version, shared_plan_version FROM cards WHERE id = ?",
+                                (cid_k,),
+                            ).fetchone()
                             if crow_r:
                                 cmeta["expectedPlanVersion"] = int(crow_r["plan_version"])
+                                cmeta["expectedSharedPlanVersion"] = int(crow_r["shared_plan_version"] or 1)
+                            vrows_r = conn.execute(
+                                "SELECT image_language, plan_version FROM card_variants WHERE card_id = ?",
+                                (cid_k,),
+                            ).fetchall()
+                            vpv_map_k: dict[str, int | None] = {"zh": None, "en": None}
+                            for vr in vrows_r:
+                                if vr["image_language"] in vpv_map_k:
+                                    vpv_map_k[str(vr["image_language"])] = int(vr["plan_version"])
+                            cmeta["expectedVariantPlanVersions"] = vpv_map_k
                             reset_any = True
 
                 if not reset_any and progress.get("planDone"):
@@ -1455,7 +1551,10 @@ class AIJobRunner:
                 self._save_progress(job_id, progress, status_val="running")
 
             plan_max_tokens = max(8192, min(16384, 6144 + len(pair_summaries) * 64))
+            job_reading_layout = str(progress.get("readingLayout") or art.get("reading_layout") or "paired")
             plan_instructions = compose_instructions("full_plan.txt", db=self.db)
+            if job_reading_layout == "zh_then_en":
+                plan_instructions = plan_instructions + SPLIT_PLAN_CAPACITY_ADDENDUM
             plan_validator = lambda d: validate_full_plan(
                 d,
                 ordered_pair_ids=ordered_pair_ids,
@@ -1631,8 +1730,11 @@ class AIJobRunner:
                 }
 
                 try:
+                    review_instructions = compose_instructions("plan_review.txt", db=self.db)
+                    if job_reading_layout == "zh_then_en":
+                        review_instructions = review_instructions + SPLIT_PLAN_CAPACITY_ADDENDUM
                     raw_review = client.call_json(
-                        instructions=compose_instructions("plan_review.txt", db=self.db),
+                        instructions=review_instructions,
                         payload=review_payload,
                         schema_name="plan_review",
                         json_schema=PLAN_REVIEW_SCHEMA,
@@ -1741,6 +1843,8 @@ class AIJobRunner:
 
                 bundle = load_article_bundle(conn, article_id)
                 art = bundle["article"]
+                if str(art.get("reading_layout") or "paired") != job_reading_layout:
+                    return []
                 if int(art["revision"]) != plan_base_rev:
                     if plan_attempt == 0:
                         stale_plan = True
@@ -1875,16 +1979,28 @@ class AIJobRunner:
                             cname = (c_spec.get("name") or "").strip() or f"配图 {cnum:02d}"
                             ratio = "1024x2320" if ctype == "comic" else ("3:2" if ctype in {"scene", "compare"} else "2:3")
                             roles = list(dict.fromkeys([r for r in (c_spec.get("roles") or []) if r in IP_ASSET_WHITELIST]))
+                            if job_reading_layout == "zh_then_en":
+                                roles = [r for r in roles if r in avail_role_ids]
                             if not roles and avail_role_ids:
                                 fallback_order = ("robot", "elder") if cnum % 2 == 1 else ("elder", "robot")
                                 chosen_fb = next((r for r in fallback_order if r in avail_role_ids), "")
                                 if chosen_fb:
                                     roles = [chosen_fb]
-                            if "sheet" in {r["id"] for r in avail_refs} and "elder" in roles and "robot" in roles and "sheet" not in roles:
+                            if (
+                                job_reading_layout != "zh_then_en"
+                                and "sheet" in {r["id"] for r in avail_refs}
+                                and "elder" in roles
+                                and "robot" in roles
+                                and "sheet" not in roles
+                            ):
                                 roles.append("sheet")
                             copy_items = c_spec.get("copy") or []
-                            cap_zh = str(copy_items[0][0]) if copy_items and len(copy_items[0]) >= 1 else cname
-                            cap_en = str(copy_items[0][1]) if copy_items and len(copy_items[0]) >= 2 else ""
+                            if job_reading_layout == "zh_then_en":
+                                cap_zh = ""
+                                cap_en = ""
+                            else:
+                                cap_zh = str(copy_items[0][0]) if copy_items and len(copy_items[0]) >= 1 else cname
+                                cap_en = str(copy_items[0][1]) if copy_items and len(copy_items[0]) >= 2 else ""
                             siblings = [
                                 {
                                     "name": (other.get("name") or "").strip(),
@@ -2011,6 +2127,8 @@ class AIJobRunner:
                             "nextParagraph": ct.get("nextParagraph"),
                             "siblingCards": ct.get("siblingCards") or [],
                             "expectedPlanVersion": ct.get("expectedPlanVersion", 1),
+                            "expectedSharedPlanVersion": 1,
+                            "expectedVariantPlanVersions": {"zh": None, "en": None},
                             "attemptSeq": 1,
                             "startedAt": None,
                             "status": "pending",
@@ -2230,6 +2348,158 @@ class AIJobRunner:
                 },
             ]
 
+    def _translate_split_blocks_if_needed(
+        self,
+        *,
+        client: OpenAIResponsesClient,
+        job_id: str,
+        article_id: str,
+        progress: dict[str, Any],
+    ) -> None:
+        """分区稿章节译文就绪后、全文规划前：按块隔离自动补译表格/列表英文，保留有效人工译文，复杂列表记 warning 不阻断排版。"""
+        conn = self.db.connect()
+        try:
+            jrow = conn.execute("SELECT invalidated FROM jobs WHERE id = ?", (job_id,)).fetchone()
+            if not jrow or jrow["invalidated"]:
+                return
+            arow = conn.execute("SELECT revision, reading_layout, document_json FROM articles WHERE id = ?", (article_id,)).fetchone()
+            if not arow or str(arow["reading_layout"] or "paired") != "zh_then_en":
+                return
+            doc = json.loads(arow["document_json"] or "{}")
+            ids_changed = ensure_document_block_ids(doc)
+        finally:
+            conn.close()
+
+        eligible: list[tuple[dict[str, Any], str, Any]] = []  # (node, source_hash, prev_en_snapshot)
+        for node in (doc.get("content") or []):
+            if not isinstance(node, dict):
+                continue
+            ntype = node.get("type")
+            if ntype not in {"protectedTable", "bulletList", "orderedList"}:
+                continue
+            attrs = node.get("attrs") or {}
+            nid = str(attrs.get("id") or "").strip()
+            if not nid:
+                continue
+            if ntype == "protectedTable":
+                headers = [str(h) for h in (attrs.get("headers") or [])]
+                rows = [[str(c) for c in r] for r in (attrs.get("rows") or [])]
+                cur_hash = compute_table_source_hash(node)
+                stored_hash = str(attrs.get("enSourceHash") or "").strip() or None
+                needs_review = bool(attrs.get("enNeedsReview"))
+                has_trans = attrs.get("headersEn") is not None or attrs.get("rowsEn") is not None
+                valid_trans = has_trans and _is_valid_table_en_complete(
+                    headers, rows, attrs.get("headersEn"), attrs.get("rowsEn")
+                )
+                if valid_trans and not needs_review and (not stored_hash or stored_hash == cur_hash):
+                    continue
+                if has_trans and (needs_review or (stored_hash and stored_hash != cur_hash)):
+                    progress["warnings"].append(f"表格 {nid} 已有待核对人工英文译文，已保留未覆盖，请核对确认。")
+                    continue
+                eligible.append((copy.deepcopy(node), cur_hash, (attrs.get("headersEn"), attrs.get("rowsEn"))))
+            else:
+                ok_shape, reason = inspect_list_shape(node)
+                if not ok_shape:
+                    progress["warnings"].append(
+                        f"列表 {nid} 包含多段或嵌套结构，已跳过自动补译并保留原文（送稿前需拆平补译）：{reason}"
+                    )
+                    continue
+                cur_hash = compute_list_source_hash(node)
+                stored_hash = str(attrs.get("enSourceHash") or "").strip() or None
+                needs_review = bool(attrs.get("enNeedsReview"))
+                has_trans = attrs.get("enItems") is not None
+                valid_trans = has_trans and is_valid_list_en_items(node, attrs.get("enItems"))[0]
+                if valid_trans and not needs_review and (not stored_hash or stored_hash == cur_hash):
+                    continue
+                if has_trans and (needs_review or (stored_hash and stored_hash != cur_hash)):
+                    progress["warnings"].append(f"列表 {nid} 已有待核对人工英文译文，已保留未覆盖，请核对确认。")
+                    continue
+                eligible.append((copy.deepcopy(node), cur_hash, copy.deepcopy(attrs.get("enItems"))))
+
+        translated_by_id: dict[str, tuple[dict[str, Any], Any]] = {}
+        for node_snap, _src_hash, prev_en_snap in eligible:
+            if self._is_invalidated(job_id):
+                return
+            nid = str((node_snap.get("attrs") or {}).get("id") or "")
+            try:
+                res_list = translate_blocks_core(
+                    [node_snap],
+                    client=client,
+                    on_event=self._make_call_logger(
+                        job_id=job_id,
+                        article_id=article_id,
+                        stage="translate_blocks",
+                        unit_id=nid,
+                    ),
+                )
+                if res_list:
+                    translated_by_id[nid] = (res_list[0], prev_en_snap)
+            except (AIError, SplitValidationError, Exception) as exc:
+                progress["warnings"].append(f"受保护块 {nid} 自动补译英文失败，已保留原文供人工补译：{exc}")
+
+        if translated_by_id or ids_changed:
+            with self.db.transaction() as tx:
+                jrow_w = tx.execute("SELECT invalidated FROM jobs WHERE id = ?", (job_id,)).fetchone()
+                if not jrow_w or jrow_w["invalidated"]:
+                    return
+                arow_w = tx.execute("SELECT reading_layout, document_json FROM articles WHERE id = ?", (article_id,)).fetchone()
+                if not arow_w or str(arow_w["reading_layout"] or "paired") != "zh_then_en":
+                    return
+                doc_now = json.loads(arow_w["document_json"] or "{}")
+                persisted_ids_now = ensure_document_block_ids(doc_now)
+                changed_any = persisted_ids_now
+
+                for node_now in (doc_now.get("content") or []):
+                    if not isinstance(node_now, dict):
+                        continue
+                    ntype = node_now.get("type")
+                    if ntype not in {"protectedTable", "bulletList", "orderedList"}:
+                        continue
+                    attrs_now = node_now.get("attrs") or {}
+                    nid = str(attrs_now.get("id") or "").strip()
+                    if nid not in translated_by_id:
+                        continue
+                    res_blk, prev_en_snap = translated_by_id[nid]
+                    if ntype == "protectedTable":
+                        fresh_hash = compute_table_source_hash(node_now)
+                        if fresh_hash != res_blk["sourceHash"]:
+                            progress["warnings"].append(f"表格 {nid} 在补译期间已修改，已跳过自动回写。")
+                            continue
+                        if (attrs_now.get("headersEn"), attrs_now.get("rowsEn")) != prev_en_snap:
+                            progress["warnings"].append(f"表格 {nid} 在补译期间已有人工英文编辑，已保留人工内容。")
+                            continue
+                        attrs_now["headersEn"] = res_blk["headersEn"]
+                        attrs_now["rowsEn"] = res_blk["rowsEn"]
+                        attrs_now["enSourceHash"] = res_blk["sourceHash"]
+                        attrs_now["enNeedsReview"] = False
+                        node_now["attrs"] = attrs_now
+                        changed_any = True
+                    else:
+                        ok_shape_now, _ = inspect_list_shape(node_now)
+                        if not ok_shape_now:
+                            continue
+                        fresh_hash = compute_list_source_hash(node_now)
+                        if fresh_hash != res_blk["sourceHash"]:
+                            progress["warnings"].append(f"列表 {nid} 在补译期间已修改，已跳过自动回写。")
+                            continue
+                        if attrs_now.get("enItems") != prev_en_snap:
+                            progress["warnings"].append(f"列表 {nid} 在补译期间已有人工英文编辑，已保留人工内容。")
+                            continue
+                        attrs_now["enItems"] = res_blk["enItems"]
+                        attrs_now["enSourceHash"] = res_blk["sourceHash"]
+                        attrs_now["enNeedsReview"] = False
+                        node_now["attrs"] = attrs_now
+                        changed_any = True
+
+                if changed_any:
+                    tx.execute(
+                        "UPDATE articles SET revision = revision + 1, document_json = ?, updated_at = ? WHERE id = ?",
+                        (json.dumps(doc_now, ensure_ascii=False), utc_now(), article_id),
+                    )
+
+        progress["blocksTranslated"] = True
+        self._save_progress(job_id, progress, status_val="running")
+
     def run_job_sync(self, job_id: str) -> None:
         """同步执行任务状态机（供后台线程和 pytest 调用）。"""
         article_id = ""
@@ -2245,8 +2515,19 @@ class AIJobRunner:
                 article_id = row["article_id"]
                 job_created_dt = _parse_iso_utc(row["created_at"])
                 progress = json.loads(row["progress_json"] or "{}")
+                arow_init = conn.execute("SELECT reading_layout FROM articles WHERE id = ?", (article_id,)).fetchone()
+                cur_article_layout = (
+                    str(arow_init["reading_layout"])
+                    if arow_init and "reading_layout" in set(arow_init.keys()) and arow_init["reading_layout"]
+                    else "paired"
+                )
             finally:
                 conn.close()
+
+            job_reading_layout = str(progress.get("readingLayout") or cur_article_layout)
+            if cur_article_layout != job_reading_layout:
+                return
+            progress.setdefault("readingLayout", job_reading_layout)
 
             locked_profile_id = str(progress.get("textProfileId") or "").strip() or None
             client = self.get_client(profile_id=locked_profile_id)
@@ -2440,6 +2721,21 @@ class AIJobRunner:
             if self._is_invalidated(job_id):
                 return
 
+            # 分区稿章节整理完成后、全文规划前：自动补译受保护表格与列表英文（按块隔离失败，不阻断排版）
+            if (
+                job_reading_layout == "zh_then_en"
+                and not progress.get("planDone")
+                and not progress.get("blocksTranslated")
+            ):
+                self._translate_split_blocks_if_needed(
+                    client=client,
+                    job_id=job_id,
+                    article_id=article_id,
+                    progress=progress,
+                )
+                if self._is_invalidated(job_id):
+                    return
+
             # ---------------- Stage 2: Full-Article Planning ----------------
             if not progress.get("planDone"):
                 current_stage = "plan"
@@ -2536,11 +2832,18 @@ class AIJobRunner:
             )
             ip_rules = load_ip_rules_summary()
             avail_refs = available_ip_refs()
+            split_instructions = (
+                load_split_prompt_instructions("card_prompt_split", db=self.db)
+                if job_reading_layout == "zh_then_en"
+                else ""
+            )
 
             conn = self.db.connect()
             try:
-                arow = conn.execute("SELECT title FROM articles WHERE id = ?", (article_id,)).fetchone()
+                arow = conn.execute("SELECT title, reading_layout FROM articles WHERE id = ?", (article_id,)).fetchone()
                 article_title = arow["title"] if arow else ""
+                if arow and str(arow["reading_layout"] or "paired") != job_reading_layout:
+                    return
             finally:
                 conn.close()
 
@@ -2561,6 +2864,81 @@ class AIJobRunner:
                     # 实际进入工作线程时立即上报 startedAt（由主调度线程即时持久化，不等首卡完成）
                     ev_queue.put(("started", cid_w, attempt_seq, utc_now()))
                     try:
+                        if job_reading_layout == "zh_then_en" and not ct_snapshot.get("isCover"):
+                            # 分区正文卡：直接走 card_prompt_split 单卡投影/调用/校验（严禁调用旧 card_prompt 或整批 prepare_split_prompts）
+                            conn_w = self.db.connect()
+                            try:
+                                arow_w = conn_w.execute(
+                                    "SELECT reading_layout, document_json FROM articles WHERE id = ?",
+                                    (article_id,),
+                                ).fetchone()
+                                if not arow_w or str(arow_w["reading_layout"] or "paired") != "zh_then_en":
+                                    ev_queue.put(("finished", cid_w, attempt_seq, {"_split": True, "outcome": "removed"}, ""))
+                                    return
+                                crow_w = conn_w.execute(
+                                    "SELECT * FROM cards WHERE id = ? AND article_id = ?",
+                                    (cid_w, article_id),
+                                ).fetchone()
+                                grow_w = (
+                                    conn_w.execute("SELECT * FROM figure_groups WHERE id = ?", (crow_w["group_id"],)).fetchone()
+                                    if (crow_w and crow_w["group_id"])
+                                    else None
+                                )
+                                if not crow_w or bool(crow_w["is_cover"]) or not grow_w or bool(grow_w["restored"]):
+                                    ev_queue.put(("finished", cid_w, attempt_seq, {"_split": True, "outcome": "removed"}, ""))
+                                    return
+                                doc_nodes_w = (json.loads(arow_w["document_json"] or "{}")).get("content") or []
+                                plan_w = inspect_card_split_prepare_plan(conn_w, crow_w, grow_w, doc_nodes_w)
+                            finally:
+                                conn_w.close()
+
+                            if plan_w["action"] == "unchanged":
+                                ev_queue.put(("finished", cid_w, attempt_seq, {"_split": True, "outcome": "unchanged"}, ""))
+                                return
+                            if plan_w["action"] == "manual_conflict":
+                                ev_queue.put(
+                                    (
+                                        "finished",
+                                        cid_w,
+                                        attempt_seq,
+                                        {"_split": True, "outcome": "manual_conflict", "conflictLang": plan_w["conflictLang"]},
+                                        "",
+                                    )
+                                )
+                                return
+
+                            split_res = call_and_validate_card_prompt_split(
+                                db=self.db,
+                                client=client,
+                                proj=plan_w["proj"],
+                                locked_blueprint=plan_w["lockedBlueprint"],
+                                instructions=split_instructions,
+                                ip_rules=ip_rules,
+                                on_event=self._make_call_logger(
+                                    job_id=job_id,
+                                    article_id=article_id,
+                                    stage="cards",
+                                    unit_id=cid_w,
+                                ),
+                            )
+                            ev_queue.put(
+                                (
+                                    "finished",
+                                    cid_w,
+                                    attempt_seq,
+                                    {
+                                        "_split": True,
+                                        "outcome": "prepared",
+                                        "proj": plan_w["proj"],
+                                        "validated": split_res["validated"],
+                                        "manifest": split_res["manifest"],
+                                        "missingLangs": plan_w["missingLangs"],
+                                    },
+                                    "",
+                                )
+                            )
+                            return
+
                         res_w = self._generate_single_card_prompt(
                             client=client,
                             card_task=ct_snapshot,
@@ -2571,7 +2949,7 @@ class AIJobRunner:
                             article_id=article_id,
                         )
                         ev_queue.put(("finished", cid_w, attempt_seq, res_w, ""))
-                    except (AIError, AIValidationError) as exc:
+                    except (AIError, AIValidationError, SplitValidationError) as exc:
                         self.pipeline_logger.log(
                             "unit_failed",
                             job_id=job_id,
@@ -2581,9 +2959,22 @@ class AIJobRunner:
                             model=model_name,
                             error_code=getattr(exc, "code", "AI_VALIDATION_ERROR"),
                             error_type=type(exc).__name__,
-                            validation_field=getattr(exc, "field", ""),
+                            validation_field=getattr(exc, "field", getattr(exc, "field_path", "")),
                         )
                         ev_queue.put(("finished", cid_w, attempt_seq, None, str(exc)))
+                    except HTTPException as exc:
+                        detail_msg = exc.detail.get("message") if isinstance(exc.detail, dict) else str(exc.detail)
+                        self.pipeline_logger.log(
+                            "unit_failed",
+                            job_id=job_id,
+                            article_id=article_id,
+                            stage="cards",
+                            unit_id=cid_w,
+                            model=model_name,
+                            error_code=(exc.detail.get("code") if isinstance(exc.detail, dict) else "HTTP_ERROR"),
+                            error_type=type(exc).__name__,
+                        )
+                        ev_queue.put(("finished", cid_w, attempt_seq, None, str(detail_msg)))
                     except Exception as exc:
                         self.pipeline_logger.log(
                             "unit_unexpected_error",
@@ -2628,6 +3019,130 @@ class AIJobRunner:
                         cmeta = (progress.get("cards") or {}).get(cid)
                         if not cmeta or int(cmeta.get("attemptSeq") or 0) != att_seq:
                             continue
+
+                        # 分区正文卡分支：在旧拆卡与 UPDATE cards.prompt 之前独立处理并结束本分支
+                        if job_reading_layout == "zh_then_en" and not cmeta.get("isCover"):
+                            if res is None:
+                                cmeta["status"] = "failed"
+                                cmeta["error"] = err
+                                self._save_progress(job_id, progress, status_val="running")
+                                continue
+                            split_outcome = res.get("outcome")
+                            if split_outcome == "removed":
+                                cmeta["status"] = "removed"
+                                cmeta["error"] = ""
+                            elif split_outcome == "unchanged":
+                                cmeta["status"] = "done"
+                                cmeta["error"] = ""
+                            elif split_outcome == "manual_conflict":
+                                cmeta["status"] = "done"
+                                cmeta["error"] = ""
+                                progress["warnings"].append(
+                                    f"卡片「{cmeta.get('name') or cid[-4:]}」已存在人工单语图片或提示词，已保留未覆盖。"
+                                )
+                            else:
+                                # 对中文单语文案执行非阻断 check_prose 提醒
+                                zh_copy_items = [
+                                    (f"{cid}:zh_{i}", str(ln["text"]))
+                                    for i, ln in enumerate(res["validated"].get("copyZh") or [])
+                                    if isinstance(ln, dict) and str(ln.get("text") or "").strip()
+                                ]
+                                if zh_copy_items:
+                                    try:
+                                        c_prose = check_chinese_nodes(zh_copy_items)
+                                        for hi in c_prose.hard_issues:
+                                            progress["warnings"].append(f"卡片 {cid[-4:]} 中文图文案文风提醒：{hi.message}")
+                                    except ProseCheckError as exc:
+                                        progress["warnings"].append(f"卡片 {cid[-4:]} 文风检查异常：{exc}")
+
+                                commit_outcome = "updated"
+                                recheck_action = ""
+                                with self.db.transaction() as tx:
+                                    jrow_w = tx.execute("SELECT invalidated FROM jobs WHERE id = ?", (job_id,)).fetchone()
+                                    if not jrow_w or jrow_w["invalidated"]:
+                                        return
+                                    arow_w = tx.execute(
+                                        "SELECT reading_layout, document_json FROM articles WHERE id = ?",
+                                        (article_id,),
+                                    ).fetchone()
+                                    if not arow_w or str(arow_w["reading_layout"] or "paired") != "zh_then_en":
+                                        return
+                                    doc_nodes_now = (json.loads(arow_w["document_json"] or "{}")).get("content") or []
+                                    now_ts = utc_now()
+                                    commit_outcome, _info = commit_single_card_split_prompt_in_tx(
+                                        tx,
+                                        article_id=article_id,
+                                        doc_nodes_now=doc_nodes_now,
+                                        proj=res["proj"],
+                                        validated=res["validated"],
+                                        manifest=res["manifest"],
+                                        missing_langs=res["missingLangs"],
+                                        now=now_ts,
+                                        check_manual_conflict=True,
+                                        expected_shared_plan_version=cmeta.get("expectedSharedPlanVersion"),
+                                        expected_variant_plan_versions=cmeta.get("expectedVariantPlanVersions"),
+                                    )
+                                    if commit_outcome == "updated":
+                                        tx.execute(
+                                            "UPDATE articles SET updated_at = ? WHERE id = ?",
+                                            (now_ts, article_id),
+                                        )
+                                    elif commit_outcome in {"user_modified", "source_changed"}:
+                                        # P2-2: 丢弃旧结果后在同一短事务内重检活跃卡真实就绪度，严禁盲标 done
+                                        crow_chk = tx.execute(
+                                            "SELECT * FROM cards WHERE id = ? AND article_id = ?",
+                                            (cid, article_id),
+                                        ).fetchone()
+                                        grow_chk = (
+                                            tx.execute(
+                                                "SELECT * FROM figure_groups WHERE id = ?",
+                                                (crow_chk["group_id"],),
+                                            ).fetchone()
+                                            if (crow_chk and crow_chk["group_id"])
+                                            else None
+                                        )
+                                        if not crow_chk or bool(crow_chk["is_cover"]) or not grow_chk or bool(grow_chk["restored"]):
+                                            recheck_action = "removed"
+                                        else:
+                                            plan_chk = inspect_card_split_prepare_plan(tx, crow_chk, grow_chk, doc_nodes_now)
+                                            recheck_action = str(plan_chk.get("action") or "prepare")
+
+                                if commit_outcome == "removed" or recheck_action == "removed":
+                                    cmeta["status"] = "removed"
+                                    cmeta["error"] = ""
+                                elif commit_outcome in {"user_modified", "source_changed"}:
+                                    if recheck_action == "unchanged":
+                                        cmeta["status"] = "done"
+                                        cmeta["error"] = ""
+                                    elif recheck_action == "manual_conflict":
+                                        cmeta["status"] = "done"
+                                        cmeta["error"] = ""
+                                        progress["warnings"].append(
+                                            f"卡片「{cmeta.get('name') or cid[-4:]}」已存在人工单语变体，已保留未覆盖，请核对。"
+                                        )
+                                    else:
+                                        cmeta["status"] = "failed"
+                                        cmeta["error"] = "设计已变更，旧结果未采用，请按最新设计重试"
+                                elif commit_outcome == "manual_conflict":
+                                    cmeta["status"] = "done"
+                                    cmeta["error"] = ""
+                                    progress["warnings"].append(
+                                        f"卡片「{cmeta.get('name') or cid[-4:]}」已存在人工单语变体，已保留未覆盖。"
+                                    )
+                                else:
+                                    cmeta["status"] = "done"
+                                    cmeta["error"] = ""
+
+                            active_vals = [v for v in (progress.get("cards") or {}).values() if v.get("status") != "removed"]
+                            done_cnt_now = sum(1 for v in active_vals if v.get("status") == "done")
+                            _set_step(
+                                progress,
+                                "cards",
+                                result_text=f"提示词已就绪 {done_cnt_now}/{len(active_vals)}（含封面）",
+                            )
+                            self._save_progress(job_id, progress, status_val="running")
+                            continue
+
                         if res is None:
                             cmeta["status"] = "failed"
                             cmeta["error"] = err

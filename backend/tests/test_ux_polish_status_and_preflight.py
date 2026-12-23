@@ -44,7 +44,7 @@ def test_list_articles_unified_status_summary_matrix(tmp_path: Path):
     # 1. 未排版原稿
     created = client.post(
         "/api/articles",
-        json={"text": "# ICD-10 编码现场排查\n\n第一段排查记录。\n\n第二段保留文字。\n"},
+        json={"text": "# ICD-10 编码现场排查\n\n第一段排查记录。\n\n第二段保留文字。\n", "readingLayout": "paired"},
     )
     assert created.status_code == 201
     art = created.json()
@@ -196,7 +196,7 @@ def test_preflight_fixes_empty_body_false_positive_and_enriches_issues(tmp_path:
     db = Database(settings.db_path)
 
     # 1. 仅有一段正文且整段转为配图卡（未采用，但已有待采用候选）-> 不应误报「正文为空」
-    created = client.post("/api/articles", json={"text": "# 纯图文卡片测试\n\n唯一的一段文字。\n"})
+    created = client.post("/api/articles", json={"text": "# 纯图文卡片测试\n\n唯一的一段文字。\n", "readingLayout": "paired"})
     assert created.status_code == 201
     art = created.json()
     aid = art["id"]

@@ -2,10 +2,12 @@ import { defineStore } from "pinia";
 import { ref } from "vue";
 import { api, ApiError } from "@/api/client";
 import { useUiStore } from "@/stores/ui";
-import type { ArticleDetail, CardItem } from "@/types/workbench";
+import type { ArticleDetail, CardItem, ImageLanguage, SplitImageLanguage } from "@/types/workbench";
 
 export interface CardSuggestEntry {
+  key: string;
   cardId: string;
+  imageLanguage: ImageLanguage;
   label: string;
   feedback: string;
   status: "idle" | "revising" | "scope_warn" | "error";
@@ -18,21 +20,31 @@ export interface CardSuggestEntry {
 export interface ReviseAndGenerateOptions {
   articleId: string;
   cardId: string;
+  imageLanguage?: ImageLanguage;
+  sharedPlanVersion?: number;
+  planVersion?: number;
   label: string;
   feedback: string;
   getRevision: () => number;
   onArticleUpdated: (article: ArticleDetail) => void;
-  onTriggerGenerate: (card: CardItem, prompt: string) => Promise<void> | void;
+  onTriggerGenerate: (card: CardItem, prompt: string, imageLanguage?: ImageLanguage) => Promise<void> | void;
+}
+
+function makeKey(cardId: string, imageLanguage: ImageLanguage = "bilingual"): string {
+  return `${cardId}:${imageLanguage}`;
 }
 
 export const useCardSuggestStore = defineStore("cardSuggest", () => {
   const ui = useUiStore();
   const entries = ref<Record<string, CardSuggestEntry>>({});
 
-  function ensureEntry(cardId: string, label = ""): CardSuggestEntry {
-    if (!entries.value[cardId]) {
-      entries.value[cardId] = {
+  function ensureEntry(cardId: string, imageLanguage: ImageLanguage = "bilingual", label = ""): CardSuggestEntry {
+    const key = makeKey(cardId, imageLanguage);
+    if (!entries.value[key]) {
+      entries.value[key] = {
+        key,
         cardId,
+        imageLanguage,
         label,
         feedback: "",
         status: "idle",
@@ -42,23 +54,35 @@ export const useCardSuggestStore = defineStore("cardSuggest", () => {
         requestToken: 0,
       };
     } else if (label) {
-      entries.value[cardId].label = label;
+      entries.value[key].label = label;
     }
-    return entries.value[cardId];
+    return entries.value[key];
   }
 
-  function getEntry(cardId: string): CardSuggestEntry | undefined {
-    return entries.value[cardId];
+  function getEntry(cardId: string, imageLanguage: ImageLanguage = "bilingual"): CardSuggestEntry | undefined {
+    return entries.value[makeKey(cardId, imageLanguage)];
   }
 
-  function setFeedback(cardId: string, text: string) {
-    const entry = ensureEntry(cardId);
+  function setFeedback(cardId: string, text: string, imageLanguage: ImageLanguage = "bilingual") {
+    const entry = ensureEntry(cardId, imageLanguage);
     entry.feedback = text;
   }
 
   async function reviseAndGenerate(opts: ReviseAndGenerateOptions): Promise<boolean> {
-    const { articleId, cardId, label, feedback, getRevision, onArticleUpdated, onTriggerGenerate } = opts;
-    const entry = ensureEntry(cardId, label);
+    const {
+      articleId,
+      cardId,
+      imageLanguage = "bilingual",
+      sharedPlanVersion,
+      planVersion,
+      label,
+      feedback,
+      getRevision,
+      onArticleUpdated,
+      onTriggerGenerate,
+    } = opts;
+    const isSplitVariant = imageLanguage === "zh" || imageLanguage === "en";
+    const entry = ensureEntry(cardId, imageLanguage, label);
     const trimmed = feedback.trim();
     if (!trimmed) {
       entry.error = "请先填写想修改的地方，再点击生成。";
@@ -79,32 +103,53 @@ export const useCardSuggestStore = defineStore("cardSuggest", () => {
     entry.startedAt = Date.now();
 
     try {
-      const res = await api.suggestCard(cardId, trimmed);
+      const res = await api.suggestCard(
+        cardId,
+        trimmed,
+        isSplitVariant
+          ? {
+              imageLanguage: imageLanguage as SplitImageLanguage,
+              sharedPlanVersion,
+              planVersion,
+            }
+          : undefined,
+      );
       if (entry.requestToken !== token) return false;
 
-      if (!res.replacement || res.replacement.splitNeeded || !String(res.replacement.prompt || "").trim()) {
+      if (
+        res.status === "unchanged" ||
+        !res.replacement ||
+        res.replacement.splitNeeded ||
+        !String(res.replacement.prompt || "").trim()
+      ) {
         entry.status = "scope_warn";
         entry.startedAt = null;
         entry.changeSummary =
           res.changeSummary ||
           (res.replacement?.splitNeeded
             ? "当前卡片信息过载，建议拆图或精简后再改，已保留原方案未覆盖。"
-            : "该修改涉及多段或邻卡调整，暂未自动修改。");
+            : "该修改涉及共享事实、多段或邻卡调整，暂未自动修改。");
         ui.showToast(`${label} 暂未覆盖原方案，请查看修改建议`);
         return false;
       }
 
       const rep = res.replacement;
-      const patchBody = {
-        cardType: rep.cardType,
-        summary: rep.summary,
-        captionZh: rep.captionZh,
-        captionEn: rep.captionEn,
-        copyItems: rep.copyItems,
-        ratio: rep.ratio,
-        refIds: rep.refIds,
-        prompt: rep.prompt,
-      };
+      const patchBody: Record<string, unknown> = isSplitVariant
+        ? {
+            imageLanguage,
+            copyItems: rep.copyItems,
+            prompt: rep.prompt,
+          }
+        : {
+            cardType: rep.cardType,
+            summary: rep.summary,
+            captionZh: rep.captionZh,
+            captionEn: rep.captionEn,
+            copyItems: rep.copyItems,
+            ratio: rep.ratio,
+            refIds: rep.refIds,
+            prompt: rep.prompt,
+          };
 
       let updated: ArticleDetail;
       try {
@@ -131,7 +176,7 @@ export const useCardSuggestStore = defineStore("cardSuggest", () => {
       const nextCard = updated.cards.find((c) => c.id === cardId);
       if (ui.auth.aiImageConfigured && nextCard) {
         ui.showToast(`${label} 方案已更新，正在重新生图…`);
-        await onTriggerGenerate(nextCard, rep.prompt);
+        await onTriggerGenerate(nextCard, rep.prompt, imageLanguage);
       } else {
         ui.showToast(`${label} 提示词已更新`);
       }
@@ -147,8 +192,8 @@ export const useCardSuggestStore = defineStore("cardSuggest", () => {
     }
   }
 
-  function clearNotice(cardId: string) {
-    const entry = entries.value[cardId];
+  function clearNotice(cardId: string, imageLanguage: ImageLanguage = "bilingual") {
+    const entry = entries.value[makeKey(cardId, imageLanguage)];
     if (!entry) return;
     entry.error = "";
     entry.changeSummary = "";
